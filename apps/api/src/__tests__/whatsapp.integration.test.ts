@@ -647,4 +647,127 @@ describe('WhatsApp Cloud API webhook & end-to-end flow integration', () => {
     );
     expect(msgStatusRes.rows[0]?.processing_status).toBe('failed');
   });
+
+  it('prevents duplicate customer creation on parallel [Haan] double-tap confirmations', async () => {
+    const suffix = crypto.randomBytes(4).toString('hex');
+    const phoneDigits = `9196${Math.floor(10000000 + Math.random() * 89999999)}`;
+    const phoneE164 = `+${phoneDigits}`;
+
+    const { data: userData } = await supabaseAdmin.auth.admin.createUser({
+      email: `wa-double-${suffix}@hisabai.test`,
+      phone: phoneE164,
+      password: `HisabAI-WA-${suffix}!`,
+      email_confirm: true,
+      phone_confirm: true,
+    });
+    const userId = userData.user!.id;
+    const bizId = crypto.randomUUID();
+    await pool.query(
+      `INSERT INTO public.users_profile (id, phone_e164, name, language) VALUES ($1, $2, 'DoubleTap Owner', 'hinglish')`,
+      [userId, phoneE164],
+    );
+    await pool.query(
+      `INSERT INTO public.businesses (id, name, business_type, status) VALUES ($1, $2, 'shopkeeper', 'active')`,
+      [bizId, `DoubleTap Shop ${suffix}`],
+    );
+    await pool.query(
+      `INSERT INTO public.business_members (business_id, user_id, role, status) VALUES ($1, $2, 'owner', 'active')`,
+      [bizId, userId],
+    );
+
+    await pool.query(
+      `INSERT INTO public.conversation_state (phone_e164, active_business_id, pending_action, expires_at)
+       VALUES ($1, $2, $3::jsonb, $4)`,
+      [
+        phoneE164,
+        bizId,
+        JSON.stringify({
+          kind: 'confirm_add_customer',
+          business_id: bizId,
+          customer_name: `Nameless ${suffix}`,
+          phone: null,
+          idempotency_key: `wa:add-${suffix}`,
+        }),
+        new Date(Date.now() + 5 * 60_000).toISOString(),
+      ],
+    );
+
+    const recorder = createRecordingWhatsAppClient();
+    const customerService = createCustomerService(pool);
+    const ledgerService = createLedgerService({ pool });
+    const magicLinkService = createMagicLinkService({ env, pool, supabaseAdmin });
+    const onboardingService = createOnboardingService({
+      pool,
+      supabaseAdmin,
+      createMagicLink: magicLinkService.createMagicLink,
+    });
+    const processor = createInboundWhatsAppProcessor({
+      pool,
+      whatsappClient: recorder.client,
+      onboardingService,
+      customerService,
+      ledgerService,
+      aiProvider: createTestAIProvider(),
+      mediaClient: createTestMediaClient(),
+    });
+
+    await Promise.all([
+      processor.processWebhookPayload({
+        object: 'whatsapp_business_account',
+        entry: [
+          {
+            changes: [
+              {
+                field: 'messages',
+                value: {
+                  messages: [
+                    {
+                      from: phoneDigits,
+                      id: `wamid.tap1.${suffix}`,
+                      type: 'interactive',
+                      interactive: {
+                        type: 'button_reply',
+                        button_reply: { id: 'confirm_yes', title: 'Haan' },
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        ],
+      }),
+      processor.processWebhookPayload({
+        object: 'whatsapp_business_account',
+        entry: [
+          {
+            changes: [
+              {
+                field: 'messages',
+                value: {
+                  messages: [
+                    {
+                      from: phoneDigits,
+                      id: `wamid.tap2.${suffix}`,
+                      type: 'interactive',
+                      interactive: {
+                        type: 'button_reply',
+                        button_reply: { id: 'confirm_yes', title: 'Haan' },
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        ],
+      }),
+    ]);
+
+    const customersRes = await pool.query<{ id: string }>(
+      `SELECT id FROM public.customers WHERE business_id = $1 AND name = $2`,
+      [bizId, `Nameless ${suffix}`],
+    );
+    expect(customersRes.rows).toHaveLength(1);
+  });
 });

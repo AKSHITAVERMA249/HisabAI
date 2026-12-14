@@ -1586,12 +1586,29 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
           }
         }
 
+        const claimRes = await pool.query<{ pending_action: unknown }>(
+          `UPDATE public.conversation_state
+           SET pending_action = NULL,
+               expires_at = NULL,
+               updated_at = $2
+           WHERE phone_e164 = $1
+             AND pending_action IS NOT NULL
+             AND pending_action->>'kind' = $3
+             AND (expires_at IS NULL OR expires_at > $2::timestamptz)
+           RETURNING pending_action`,
+          [senderPhone, now.toISOString(), pendingAction.kind],
+        );
+        if (claimRes.rows.length === 0) {
+          await whatsappClient.sendText(senderPhone, WHATSAPP_MESSAGES.noPendingAction());
+          await markMessageStatus(msg.id, 'done', { businessId: resolvedBusinessId });
+          return;
+        }
+
         const outcome = await executePendingConfirmation({
           senderPhone,
           pending: pendingAction,
           memberships,
         });
-        await upsertConversationState(senderPhone, outcome.businessId, null, null);
         await whatsappClient.sendText(senderPhone, outcome.replyText);
         if (waSoftWarning) {
           await whatsappClient.sendText(senderPhone, waSoftWarning);

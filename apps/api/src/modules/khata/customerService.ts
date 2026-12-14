@@ -168,12 +168,72 @@ export function createCustomerService(pool: DbPoolLike) {
       limit: number;
       offset: number;
     }> {
+      const rawQuery = options.q?.trim() ?? '';
+      const filter = options.filter ?? 'all';
+      const offset = options.offset ?? 0;
+
+      if (!rawQuery) {
+        const includeArchived = options.includeArchived === true;
+        const limit = options.limit ?? null;
+        const balanceClause =
+          filter === 'due'
+            ? 'AND COALESCE(cb.balance, 0) > 0'
+            : filter === 'advance'
+              ? 'AND COALESCE(cb.balance, 0) < 0'
+              : filter === 'settled'
+                ? 'AND COALESCE(cb.balance, 0) = 0'
+                : '';
+
+        const [countRes, rowsRes] = await Promise.all([
+          pool.query<{ total: string }>(
+            `SELECT COUNT(*)::text AS total
+             FROM public.customers c
+             LEFT JOIN public.customer_balances cb
+               ON cb.business_id = c.business_id
+              AND cb.customer_id = c.id
+             WHERE c.business_id = $1
+               AND ($2::boolean OR c.archived_at IS NULL)
+               ${balanceClause}`,
+            [businessId, includeArchived],
+          ),
+          pool.query<CustomerRow>(
+            `SELECT
+               c.id,
+               c.business_id,
+               c.name,
+               c.name_normalized,
+               c.phone,
+               c.archived_at::text AS archived_at,
+               c.created_at::text AS created_at,
+               COALESCE(cb.balance, 0)::numeric(14,2)::text AS balance
+             FROM public.customers c
+             LEFT JOIN public.customer_balances cb
+               ON cb.business_id = c.business_id
+              AND cb.customer_id = c.id
+             WHERE c.business_id = $1
+               AND ($2::boolean OR c.archived_at IS NULL)
+               ${balanceClause}
+             ORDER BY c.created_at ASC, c.id ASC
+             LIMIT $3
+             OFFSET $4`,
+            [businessId, includeArchived, limit, offset],
+          ),
+        ]);
+
+        const total = Number(countRes.rows[0]?.total ?? '0');
+        return {
+          customers: rowsRes.rows,
+          total,
+          limit: limit ?? (total > 0 ? total : 20),
+          offset,
+        };
+      }
+
       const matched = await this.search(businessId, {
-        q: options.q,
+        q: rawQuery,
         includeArchived: options.includeArchived,
       });
 
-      const filter = options.filter ?? 'all';
       const filtered =
         filter === 'all'
           ? matched
@@ -189,7 +249,6 @@ export function createCustomerService(pool: DbPoolLike) {
             });
 
       const total = filtered.length;
-      const offset = options.offset ?? 0;
       const limit = options.limit ?? (total > 0 ? total : 20);
       const customers =
         options.limit !== undefined || offset > 0
