@@ -1,37 +1,77 @@
-import crypto from 'node:crypto';
 import {
+  CustomerPhoneSchema,
+  PositiveMoneyAmountSchema,
+  parseDecimalToPaise,
   type BusinessRole,
   type BusinessType,
+  type IntentResult,
   type WhatsAppInboundMessage,
   type WhatsAppWebhookPayload,
 } from '@hisabai/shared';
 import { z } from 'zod';
 import type { Logger } from '../../lib/logger.js';
 import type { DbPoolLike } from '../../services/auditLog.js';
+import { runWithAIBusinessContext } from '../ai/aiLogService.js';
+import { normalizeDevanagariDigits } from '../ai/hindiNumbers.js';
+import type { AIProvider } from '../ai/types.js';
 import type { createCustomerService } from '../khata/customerService.js';
 import type { createLedgerService } from '../khata/ledgerService.js';
 import type { createOnboardingService } from '../onboarding/service.js';
-import { parseWhatsAppCommand } from './commandRouter.js';
-import { WHATSAPP_MESSAGES } from './formatter.js';
+import { formatInrAmount, WHATSAPP_MESSAGES } from './formatter.js';
+import type { WhatsAppMediaClient } from './mediaClient.js';
 import type { WhatsAppClient } from './whatsappClient.js';
 
 export const PENDING_ACTION_TTL_MS = 5 * 60 * 1000;
 
-const PendingConfirmSchema = z.object({
+const PendingConfirmTxSchema = z.object({
   kind: z.literal('confirm_tx'),
+  transaction_type: z.enum(['CREDIT', 'PAYMENT', 'SALE', 'ADJUSTMENT']),
+  business_id: z.string().uuid(),
+  customer_id: z.string().uuid().nullable(),
+  customer_name: z.string().nullable(),
+  amount: z.string(),
+  description: z.string().nullable().optional(),
+  idempotency_key: z.string(),
+});
+
+const PendingConfirmCreateAndTxSchema = z.object({
+  kind: z.literal('confirm_create_and_tx'),
   transaction_type: z.enum(['CREDIT', 'PAYMENT']),
   business_id: z.string().uuid(),
-  customer_id: z.string().uuid(),
-  customer_name: z.string(),
+  customer_name: z.string().min(1),
   amount: z.string(),
+  description: z.string().nullable().optional(),
+  idempotency_key: z.string(),
+});
+
+const PendingConfirmAddCustomerSchema = z.object({
+  kind: z.literal('confirm_add_customer'),
+  business_id: z.string().uuid(),
+  customer_name: z.string().min(1),
+  phone: z.string().nullable().optional(),
+  idempotency_key: z.string(),
+});
+
+const PendingConfirmUpdateCustomerSchema = z.object({
+  kind: z.literal('confirm_update_customer'),
+  business_id: z.string().uuid(),
+  customer_id: z.string().uuid(),
+  current_name: z.string(),
+  new_name: z.string().nullable().optional(),
+  phone: z.string().nullable().optional(),
   idempotency_key: z.string(),
 });
 
 const PendingSelectCustomerSchema = z.object({
   kind: z.literal('select_customer'),
-  transaction_type: z.enum(['CREDIT', 'PAYMENT']),
+  next_kind: z.enum(['tx', 'history', 'update']),
+  transaction_type: z.enum(['CREDIT', 'PAYMENT']).optional(),
   business_id: z.string().uuid(),
-  amount: z.string(),
+  amount: z.string().optional(),
+  description: z.string().nullable().optional(),
+  new_name: z.string().nullable().optional(),
+  phone: z.string().nullable().optional(),
+  idempotency_key: z.string(),
   candidates: z.array(
     z.object({
       id: z.string().uuid(),
@@ -41,7 +81,10 @@ const PendingSelectCustomerSchema = z.object({
 });
 
 const PendingActionSchema = z.discriminatedUnion('kind', [
-  PendingConfirmSchema,
+  PendingConfirmTxSchema,
+  PendingConfirmCreateAndTxSchema,
+  PendingConfirmAddCustomerSchema,
+  PendingConfirmUpdateCustomerSchema,
   PendingSelectCustomerSchema,
 ]);
 
@@ -67,6 +110,11 @@ export interface InboundProcessorDeps {
   onboardingService: ReturnType<typeof createOnboardingService>;
   customerService: ReturnType<typeof createCustomerService>;
   ledgerService: ReturnType<typeof createLedgerService>;
+  aiProvider: AIProvider;
+  mediaClient?: WhatsAppMediaClient;
+  aiConfidenceThreshold?: number;
+  maxTransactionAmountInr?: number;
+  largeAmountConfirmThresholdInr?: number;
   logger?: Logger;
   now?: () => Date;
 }
@@ -153,7 +201,20 @@ function isCancelResponse(extracted: ExtractedInbound): boolean {
 }
 
 export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
-  const { pool, whatsappClient, onboardingService, customerService, ledgerService, logger } = deps;
+  const {
+    pool,
+    whatsappClient,
+    onboardingService,
+    customerService,
+    ledgerService,
+    aiProvider,
+    mediaClient,
+    logger,
+  } = deps;
+  const confidenceThreshold = deps.aiConfidenceThreshold ?? 0.7;
+  const maxAmountInr = deps.maxTransactionAmountInr ?? 1_000_000;
+  const maxAmountPaise = BigInt(maxAmountInr) * 100n;
+  const largeAmountPaise = BigInt(deps.largeAmountConfirmThresholdInr ?? 10_000) * 100n;
   const nowFn = deps.now ?? (() => new Date());
   const activeTasks = new Set<Promise<void>>();
 
@@ -237,6 +298,593 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
     await whatsappClient.sendText(phoneE164, reply.body);
   }
 
+  function validateBackendAmount(rawAmount: string | number | null | undefined): {
+    formatted: string;
+    isLarge: boolean;
+  } | null {
+    if (rawAmount === null || rawAmount === undefined) {
+      return null;
+    }
+    const normalizedInput =
+      typeof rawAmount === 'string' ? normalizeDevanagariDigits(rawAmount) : rawAmount;
+    const parsed = PositiveMoneyAmountSchema.safeParse(normalizedInput);
+    if (!parsed.success) {
+      return null;
+    }
+    const paise = parseDecimalToPaise(parsed.data, { allowNegative: false });
+    if (paise === null || paise <= 0n || paise > maxAmountPaise) {
+      return null;
+    }
+    return {
+      formatted: parsed.data,
+      isLarge: paise >= largeAmountPaise,
+    };
+  }
+
+  async function sendConfirmWithOptionalTranscript(
+    phoneE164: string,
+    promptBody: string,
+    voiceTranscript: string | null,
+  ): Promise<void> {
+    const body = voiceTranscript
+      ? WHATSAPP_MESSAGES.withTranscriptPreview(voiceTranscript, promptBody)
+      : promptBody;
+
+    await whatsappClient.sendButtons(phoneE164, body, [
+      { id: 'confirm_yes', title: 'Haan' },
+      { id: 'confirm_no', title: 'Nahi' },
+    ]);
+  }
+
+  async function executePendingConfirmation(params: {
+    senderPhone: string;
+    pending: PendingAction;
+    memberships: MemberBusinessRow[];
+  }): Promise<{ businessId: string; replyText: string }> {
+    const { pending, memberships } = params;
+    const verified = memberships.find((m) => m.business_id === pending.business_id);
+    if (!verified) {
+      throw new Error('Membership no longer active');
+    }
+
+    const ctx = {
+      businessId: verified.business_id,
+      actorId: verified.user_id,
+      role: verified.role,
+    };
+
+    if (pending.kind === 'confirm_add_customer') {
+      const created = await customerService.create(ctx, {
+        name: pending.customer_name,
+        ...(pending.phone ? { phone: pending.phone } : {}),
+      });
+      return {
+        businessId: verified.business_id,
+        replyText: WHATSAPP_MESSAGES.customerCreated(created.name),
+      };
+    }
+
+    if (pending.kind === 'confirm_update_customer') {
+      const updated = await customerService.update(ctx, pending.customer_id, {
+        ...(pending.new_name ? { name: pending.new_name } : {}),
+        ...(pending.phone ? { phone: pending.phone } : {}),
+      });
+      return {
+        businessId: verified.business_id,
+        replyText: WHATSAPP_MESSAGES.customerUpdated(updated.name),
+      };
+    }
+
+    if (pending.kind === 'confirm_create_and_tx') {
+      const created = await customerService.create(ctx, {
+        name: pending.customer_name,
+      });
+      const txResult =
+        pending.transaction_type === 'CREDIT'
+          ? await ledgerService.addCredit(ctx, {
+              customerId: created.id,
+              amount: pending.amount,
+              description: pending.description ?? 'WhatsApp udhaar',
+              idempotencyKey: pending.idempotency_key,
+            })
+          : await ledgerService.recordPayment(ctx, {
+              customerId: created.id,
+              amount: pending.amount,
+              description: pending.description ?? 'WhatsApp jama',
+              idempotencyKey: pending.idempotency_key,
+            });
+      return {
+        businessId: verified.business_id,
+        replyText: WHATSAPP_MESSAGES.transactionSaved({
+          actionType: pending.transaction_type,
+          customerName: created.name,
+          amount: pending.amount,
+          newBalance: txResult.balance,
+        }),
+      };
+    }
+
+    if (pending.kind === 'confirm_tx') {
+      let txResult;
+      switch (pending.transaction_type) {
+        case 'CREDIT':
+          txResult = await ledgerService.addCredit(ctx, {
+            customerId: pending.customer_id!,
+            amount: pending.amount,
+            description: pending.description ?? 'WhatsApp udhaar',
+            idempotencyKey: pending.idempotency_key,
+          });
+          break;
+        case 'PAYMENT':
+          txResult = await ledgerService.recordPayment(ctx, {
+            customerId: pending.customer_id!,
+            amount: pending.amount,
+            description: pending.description ?? 'WhatsApp jama',
+            idempotencyKey: pending.idempotency_key,
+          });
+          break;
+        case 'SALE':
+          txResult = await ledgerService.recordSale(ctx, {
+            customerId: pending.customer_id ?? undefined,
+            amount: pending.amount,
+            description: pending.description ?? 'WhatsApp cash sale',
+            idempotencyKey: pending.idempotency_key,
+          });
+          break;
+        case 'ADJUSTMENT':
+          txResult = await ledgerService.adjust(ctx, {
+            customerId: pending.customer_id!,
+            amount: pending.amount,
+            reason: pending.description ?? 'WhatsApp adjustment',
+            idempotencyKey: pending.idempotency_key,
+          });
+          break;
+      }
+
+      return {
+        businessId: verified.business_id,
+        replyText: WHATSAPP_MESSAGES.transactionSaved({
+          actionType: pending.transaction_type,
+          customerName: pending.customer_name,
+          amount: pending.amount,
+          newBalance: txResult.balance,
+        }),
+      };
+    }
+
+    throw new Error('Invalid pending action kind');
+  }
+
+  async function handleIntentResult(params: {
+    senderPhone: string;
+    messageId: string;
+    activeBusiness: MemberBusinessRow;
+    memberships: MemberBusinessRow[];
+    intentResult: IntentResult;
+    voiceTranscript: string | null;
+  }): Promise<void> {
+    const { senderPhone, messageId, activeBusiness, memberships, intentResult, voiceTranscript } =
+      params;
+    const now = nowFn();
+    const idempotencyKey = `wa:${messageId}`;
+
+    // Low confidence or missing fields -> ask clarification, never guess
+    if (
+      intentResult.intent !== 'unknown' &&
+      (intentResult.confidence < confidenceThreshold ||
+        (intentResult.missing_fields && intentResult.missing_fields.length > 0))
+    ) {
+      const clarification =
+        intentResult.clarification_question ?? WHATSAPP_MESSAGES.lowConfidenceClarification();
+      const body = voiceTranscript
+        ? WHATSAPP_MESSAGES.withTranscriptPreview(voiceTranscript, clarification)
+        : clarification;
+      await whatsappClient.sendText(senderPhone, body);
+      return;
+    }
+
+    switch (intentResult.intent) {
+      case 'unknown': {
+        const msg =
+          intentResult.clarification_question ??
+          (voiceTranscript
+            ? WHATSAPP_MESSAGES.withTranscriptPreview(
+                voiceTranscript,
+                WHATSAPP_MESSAGES.unknownCommand(),
+              )
+            : WHATSAPP_MESSAGES.unknownCommand());
+        await whatsappClient.sendText(senderPhone, msg);
+        return;
+      }
+
+      case 'switch_business': {
+        if (memberships.length < 2) {
+          await whatsappClient.sendText(
+            senderPhone,
+            WHATSAPP_MESSAGES.businessSelected(activeBusiness.business_name),
+          );
+        } else {
+          await sendBusinessChooser(senderPhone, memberships);
+        }
+        return;
+      }
+
+      case 'get_daily_summary': {
+        const summary = await ledgerService.getDailySummary(
+          activeBusiness.business_id,
+          intentResult.date ?? undefined,
+        );
+        await whatsappClient.sendText(
+          senderPhone,
+          WHATSAPP_MESSAGES.dailySummary(activeBusiness.business_name, summary),
+        );
+        return;
+      }
+
+      case 'send_reminder': {
+        await whatsappClient.sendText(senderPhone, WHATSAPP_MESSAGES.reminderNotSupportedYet());
+        return;
+      }
+
+      case 'check_balance': {
+        const query = intentResult.customer_name?.trim();
+        if (!query) {
+          await whatsappClient.sendText(
+            senderPhone,
+            intentResult.clarification_question ?? WHATSAPP_MESSAGES.lowConfidenceClarification(),
+          );
+          return;
+        }
+        const matches = await customerService.search(activeBusiness.business_id, { q: query });
+        if (matches.length === 0) {
+          await whatsappClient.sendText(senderPhone, WHATSAPP_MESSAGES.customerNotFound(query));
+        } else if (matches.length === 1 && matches[0]) {
+          await whatsappClient.sendText(
+            senderPhone,
+            WHATSAPP_MESSAGES.balanceSingle(matches[0].name, matches[0].balance),
+          );
+        } else {
+          await whatsappClient.sendText(
+            senderPhone,
+            WHATSAPP_MESSAGES.balanceMultiple(query, matches),
+          );
+        }
+        return;
+      }
+
+      case 'get_history': {
+        const query = intentResult.customer_name?.trim();
+        if (!query) {
+          await whatsappClient.sendText(
+            senderPhone,
+            intentResult.clarification_question ?? WHATSAPP_MESSAGES.lowConfidenceClarification(),
+          );
+          return;
+        }
+        const matches = await customerService.search(activeBusiness.business_id, { q: query });
+        if (matches.length === 0) {
+          await whatsappClient.sendText(senderPhone, WHATSAPP_MESSAGES.customerNotFound(query));
+          return;
+        }
+        if (matches.length === 1 && matches[0]) {
+          const statement = await ledgerService.getStatement(
+            activeBusiness.business_id,
+            matches[0].id,
+            {
+              from: intentResult.date_from ?? undefined,
+              to: intentResult.date_to ?? undefined,
+            },
+          );
+          await whatsappClient.sendText(
+            senderPhone,
+            WHATSAPP_MESSAGES.customerHistory(matches[0].name, statement),
+          );
+          return;
+        }
+
+        const candidates = matches.slice(0, 10).map((m) => ({ id: m.id, name: m.name }));
+        await upsertConversationState(
+          senderPhone,
+          activeBusiness.business_id,
+          {
+            kind: 'select_customer',
+            next_kind: 'history',
+            business_id: activeBusiness.business_id,
+            idempotency_key: idempotencyKey,
+            candidates,
+          },
+          new Date(now.getTime() + PENDING_ACTION_TTL_MS),
+        );
+        await whatsappClient.sendList(senderPhone, {
+          body: WHATSAPP_MESSAGES.selectCustomerForAction({
+            actionLabel: 'khata history',
+            query,
+          }),
+          buttonText: 'Customer Chunein',
+          sectionTitle: 'Matching Customers',
+          rows: candidates.map((c) => ({ id: `cust:${c.id}`, title: c.name })),
+        });
+        return;
+      }
+
+      case 'add_customer': {
+        const customerName = intentResult.customer_name?.trim();
+        if (!customerName) {
+          await whatsappClient.sendText(
+            senderPhone,
+            intentResult.clarification_question ?? 'Customer ka naam kya rakhna hai?',
+          );
+          return;
+        }
+        let validatedPhone: string | null = null;
+        if (intentResult.phone) {
+          const parsedPhone = CustomerPhoneSchema.safeParse(intentResult.phone);
+          if (parsedPhone.success) {
+            validatedPhone = parsedPhone.data;
+          }
+        }
+        await upsertConversationState(
+          senderPhone,
+          activeBusiness.business_id,
+          {
+            kind: 'confirm_add_customer',
+            business_id: activeBusiness.business_id,
+            customer_name: customerName,
+            phone: validatedPhone,
+            idempotency_key: idempotencyKey,
+          },
+          new Date(now.getTime() + PENDING_ACTION_TTL_MS),
+        );
+        await sendConfirmWithOptionalTranscript(
+          senderPhone,
+          WHATSAPP_MESSAGES.confirmAddCustomer({
+            customerName,
+            phone: validatedPhone,
+            businessName: activeBusiness.business_name,
+          }),
+          voiceTranscript,
+        );
+        return;
+      }
+
+      case 'update_customer': {
+        const query = intentResult.customer_name?.trim();
+        if (!query || (!intentResult.new_name && !intentResult.phone)) {
+          await whatsappClient.sendText(
+            senderPhone,
+            intentResult.clarification_question ?? WHATSAPP_MESSAGES.lowConfidenceClarification(),
+          );
+          return;
+        }
+        const matches = await customerService.search(activeBusiness.business_id, { q: query });
+        if (matches.length === 0) {
+          await whatsappClient.sendText(senderPhone, WHATSAPP_MESSAGES.customerNotFound(query));
+          return;
+        }
+        let validatedPhone: string | null = null;
+        if (intentResult.phone) {
+          const parsedPhone = CustomerPhoneSchema.safeParse(intentResult.phone);
+          if (parsedPhone.success) {
+            validatedPhone = parsedPhone.data;
+          }
+        }
+        if (matches.length === 1 && matches[0]) {
+          await upsertConversationState(
+            senderPhone,
+            activeBusiness.business_id,
+            {
+              kind: 'confirm_update_customer',
+              business_id: activeBusiness.business_id,
+              customer_id: matches[0].id,
+              current_name: matches[0].name,
+              new_name: intentResult.new_name ?? null,
+              phone: validatedPhone,
+              idempotency_key: idempotencyKey,
+            },
+            new Date(now.getTime() + PENDING_ACTION_TTL_MS),
+          );
+          await sendConfirmWithOptionalTranscript(
+            senderPhone,
+            WHATSAPP_MESSAGES.confirmUpdateCustomer({
+              currentName: matches[0].name,
+              newName: intentResult.new_name ?? null,
+              phone: validatedPhone,
+              businessName: activeBusiness.business_name,
+            }),
+            voiceTranscript,
+          );
+          return;
+        }
+
+        const candidates = matches.slice(0, 10).map((m) => ({ id: m.id, name: m.name }));
+        await upsertConversationState(
+          senderPhone,
+          activeBusiness.business_id,
+          {
+            kind: 'select_customer',
+            next_kind: 'update',
+            business_id: activeBusiness.business_id,
+            new_name: intentResult.new_name ?? null,
+            phone: validatedPhone,
+            idempotency_key: idempotencyKey,
+            candidates,
+          },
+          new Date(now.getTime() + PENDING_ACTION_TTL_MS),
+        );
+        await whatsappClient.sendList(senderPhone, {
+          body: WHATSAPP_MESSAGES.selectCustomerForAction({
+            actionLabel: 'update',
+            query,
+          }),
+          buttonText: 'Customer Chunein',
+          sectionTitle: 'Matching Customers',
+          rows: candidates.map((c) => ({ id: `cust:${c.id}`, title: c.name })),
+        });
+        return;
+      }
+
+      case 'add_transaction':
+      case 'record_payment': {
+        const txType =
+          intentResult.intent === 'record_payment' ? 'PAYMENT' : intentResult.transaction_type;
+
+        if (
+          txType === 'ADJUSTMENT' &&
+          activeBusiness.role !== 'owner' &&
+          activeBusiness.role !== 'manager'
+        ) {
+          await whatsappClient.sendText(senderPhone, WHATSAPP_MESSAGES.roleDeniedForAdjustment());
+          return;
+        }
+
+        const checkedAmount = validateBackendAmount(intentResult.amount);
+        if (!checkedAmount) {
+          await whatsappClient.sendText(
+            senderPhone,
+            intentResult.clarification_question ?? WHATSAPP_MESSAGES.invalidAmount(maxAmountInr),
+          );
+          return;
+        }
+
+        const customerName = intentResult.customer_name?.trim() ?? null;
+        if (txType !== 'SALE' && !customerName) {
+          await whatsappClient.sendText(
+            senderPhone,
+            intentResult.clarification_question ?? 'Kis customer ke naam par likhna hai?',
+          );
+          return;
+        }
+
+        if (txType === 'SALE' && !customerName) {
+          await upsertConversationState(
+            senderPhone,
+            activeBusiness.business_id,
+            {
+              kind: 'confirm_tx',
+              transaction_type: 'SALE',
+              business_id: activeBusiness.business_id,
+              customer_id: null,
+              customer_name: null,
+              amount: checkedAmount.formatted,
+              description: intentResult.description ?? null,
+              idempotency_key: idempotencyKey,
+            },
+            new Date(now.getTime() + PENDING_ACTION_TTL_MS),
+          );
+          await sendConfirmWithOptionalTranscript(
+            senderPhone,
+            WHATSAPP_MESSAGES.confirmPendingAction({
+              actionType: 'SALE',
+              customerName: null,
+              amount: checkedAmount.formatted,
+              businessName: activeBusiness.business_name,
+              isLargeAmount: checkedAmount.isLarge,
+            }),
+            voiceTranscript,
+          );
+          return;
+        }
+
+        const matches = await customerService.search(activeBusiness.business_id, {
+          q: customerName!,
+        });
+
+        if (matches.length === 0) {
+          if (txType === 'CREDIT' || txType === 'PAYMENT') {
+            await upsertConversationState(
+              senderPhone,
+              activeBusiness.business_id,
+              {
+                kind: 'confirm_create_and_tx',
+                transaction_type: txType,
+                business_id: activeBusiness.business_id,
+                customer_name: customerName!,
+                amount: checkedAmount.formatted,
+                description: intentResult.description ?? null,
+                idempotency_key: idempotencyKey,
+              },
+              new Date(now.getTime() + PENDING_ACTION_TTL_MS),
+            );
+            await sendConfirmWithOptionalTranscript(
+              senderPhone,
+              WHATSAPP_MESSAGES.offerCreateCustomerAndTx({
+                customerName: customerName!,
+                actionType: txType,
+                amount: checkedAmount.formatted,
+                businessName: activeBusiness.business_name,
+              }),
+              voiceTranscript,
+            );
+          } else {
+            await whatsappClient.sendText(
+              senderPhone,
+              WHATSAPP_MESSAGES.customerNotFound(customerName!),
+            );
+          }
+          return;
+        }
+
+        if (matches.length === 1 && matches[0]) {
+          await upsertConversationState(
+            senderPhone,
+            activeBusiness.business_id,
+            {
+              kind: 'confirm_tx',
+              transaction_type: txType,
+              business_id: activeBusiness.business_id,
+              customer_id: matches[0].id,
+              customer_name: matches[0].name,
+              amount: checkedAmount.formatted,
+              description: intentResult.description ?? null,
+              idempotency_key: idempotencyKey,
+            },
+            new Date(now.getTime() + PENDING_ACTION_TTL_MS),
+          );
+          await sendConfirmWithOptionalTranscript(
+            senderPhone,
+            WHATSAPP_MESSAGES.confirmPendingAction({
+              actionType: txType,
+              customerName: matches[0].name,
+              amount: checkedAmount.formatted,
+              businessName: activeBusiness.business_name,
+              isLargeAmount: checkedAmount.isLarge,
+            }),
+            voiceTranscript,
+          );
+          return;
+        }
+
+        // Ambiguous customer match (2+): show list to choose, never guess
+        const candidates = matches.slice(0, 10).map((m) => ({ id: m.id, name: m.name }));
+        const actionTypeForList: 'CREDIT' | 'PAYMENT' = txType === 'PAYMENT' ? 'PAYMENT' : 'CREDIT';
+        await upsertConversationState(
+          senderPhone,
+          activeBusiness.business_id,
+          {
+            kind: 'select_customer',
+            next_kind: 'tx',
+            transaction_type: actionTypeForList,
+            business_id: activeBusiness.business_id,
+            amount: checkedAmount.formatted,
+            description: intentResult.description ?? null,
+            idempotency_key: idempotencyKey,
+            candidates,
+          },
+          new Date(now.getTime() + PENDING_ACTION_TTL_MS),
+        );
+        await whatsappClient.sendList(senderPhone, {
+          body: WHATSAPP_MESSAGES.selectCustomerForAction({
+            actionLabel: `${formatInrAmount(checkedAmount.formatted)} ${actionTypeForList === 'CREDIT' ? 'udhaar' : 'jama'}`,
+            query: customerName!,
+          }),
+          buttonText: 'Customer Chunein',
+          sectionTitle: 'Matching Customers',
+          rows: candidates.map((c) => ({ id: `cust:${c.id}`, title: c.name })),
+        });
+      }
+    }
+  }
+
   async function handleSingleMessage(msg: WhatsAppInboundMessage): Promise<void> {
     const senderPhone = normalizeMetaPhoneToE164(msg.from);
     const extracted = extractInboundContent(msg);
@@ -266,12 +914,6 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
     let resolvedBusinessId: string | null = null;
 
     try {
-      if (extracted.kind === 'audio') {
-        await whatsappClient.sendText(senderPhone, WHATSAPP_MESSAGES.audioNotSupportedYet());
-        await markMessageStatus(msg.id, 'done');
-        return;
-      }
-
       if (extracted.kind === 'unsupported') {
         await whatsappClient.sendText(senderPhone, WHATSAPP_MESSAGES.unknownCommand());
         await markMessageStatus(msg.id, 'done');
@@ -292,13 +934,12 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
          INNER JOIN public.businesses b
            ON b.id = bm.business_id
          WHERE u.phone_e164 = $1
-         ORDER BY b.created_at ASC, b.id ASC`,
+         ORDER BY b.created_at ASC, b.name ASC, b.id ASC`,
         [senderPhone],
       );
 
       const memberships = memberRes.rows;
 
-      // Check if unknown sender OR active "naya business" onboarding session
       const additionalSessionRes =
         memberships.length > 0
           ? await pool.query<{ id: string }>(
@@ -317,6 +958,14 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
         extracted.kind === 'text' && extracted.value.trim().toLowerCase() === 'naya business';
 
       if (memberships.length === 0 || isNayaBusinessCmd || additionalSessionRes.rows.length > 0) {
+        if (extracted.kind === 'audio') {
+          await whatsappClient.sendText(
+            senderPhone,
+            'Onboarding ke liye kripya text mein apni dukaan ka naam likhein.',
+          );
+          await markMessageStatus(msg.id, 'done');
+          return;
+        }
         const onboardResult = await onboardingService.handleOnboardingMessage({
           phone_e164: senderPhone,
           kind: extracted.kind === 'text' ? 'text' : 'button',
@@ -339,7 +988,7 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
       );
       const convRow = convRes.rows[0] ?? null;
 
-      // Handle explicit business selection from interactive list (`biz:<uuid>`)
+      // Explicit business selection from interactive list (`biz:<uuid>`)
       if (
         (extracted.kind === 'list' || extracted.kind === 'button') &&
         extracted.value.startsWith('biz:')
@@ -392,7 +1041,7 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
 
       // 1. Handle confirmation / cancellation of pending_action
       if (isConfirmResponse(extracted) || isCancelResponse(extracted)) {
-        if (!pendingAction) {
+        if (!pendingAction || pendingAction.kind === 'select_customer') {
           await whatsappClient.sendText(senderPhone, WHATSAPP_MESSAGES.noPendingAction());
           await markMessageStatus(msg.id, 'done', { businessId: resolvedBusinessId });
           return;
@@ -412,60 +1061,14 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
           return;
         }
 
-        if (pendingAction.kind !== 'confirm_tx') {
-          await whatsappClient.sendText(senderPhone, WHATSAPP_MESSAGES.noPendingAction());
-          await markMessageStatus(msg.id, 'done', { businessId: resolvedBusinessId });
-          return;
-        }
-
-        // Re-verify membership for pendingAction.business_id server-side
-        const verifiedMembership = memberships.find(
-          (m) => m.business_id === pendingAction.business_id,
-        );
-        if (!verifiedMembership) {
-          await upsertConversationState(senderPhone, activeBusiness.business_id, null, null);
-          await whatsappClient.sendText(senderPhone, WHATSAPP_MESSAGES.friendlyFailure());
-          await markMessageStatus(msg.id, 'failed', {
-            businessId: resolvedBusinessId,
-            error: 'Membership no longer active',
-          });
-          return;
-        }
-
-        const txCtx = {
-          businessId: verifiedMembership.business_id,
-          actorId: verifiedMembership.user_id,
-          role: verifiedMembership.role,
-        };
-
-        const txResult =
-          pendingAction.transaction_type === 'CREDIT'
-            ? await ledgerService.addCredit(txCtx, {
-                customerId: pendingAction.customer_id,
-                amount: pendingAction.amount,
-                description: 'WhatsApp udhaar',
-                idempotencyKey: pendingAction.idempotency_key,
-              })
-            : await ledgerService.recordPayment(txCtx, {
-                customerId: pendingAction.customer_id,
-                amount: pendingAction.amount,
-                description: 'WhatsApp jama',
-                idempotencyKey: pendingAction.idempotency_key,
-              });
-
-        await upsertConversationState(senderPhone, verifiedMembership.business_id, null, null);
-
-        // Reply ONLY after DB transaction has committed
-        await whatsappClient.sendText(
+        const outcome = await executePendingConfirmation({
           senderPhone,
-          WHATSAPP_MESSAGES.transactionSaved({
-            actionType: pendingAction.transaction_type,
-            customerName: pendingAction.customer_name,
-            amount: pendingAction.amount,
-            newBalance: txResult.balance ?? '0.00',
-          }),
-        );
-        await markMessageStatus(msg.id, 'done', { businessId: verifiedMembership.business_id });
+          pending: pendingAction,
+          memberships,
+        });
+        await upsertConversationState(senderPhone, outcome.businessId, null, null);
+        await whatsappClient.sendText(senderPhone, outcome.replyText);
+        await markMessageStatus(msg.id, 'done', { businessId: outcome.businessId });
         return;
       }
 
@@ -490,46 +1093,81 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
           return;
         }
 
-        const confirmPending: PendingAction = {
-          kind: 'confirm_tx',
-          transaction_type: pendingAction.transaction_type,
-          business_id: activeBusiness.business_id,
-          customer_id: candidate.id,
-          customer_name: candidate.name,
-          amount: pendingAction.amount,
-          idempotency_key: crypto.randomUUID(),
-        };
-        const expiresAt = new Date(now.getTime() + PENDING_ACTION_TTL_MS);
+        if (pendingAction.next_kind === 'history') {
+          const statement = await ledgerService.getStatement(
+            activeBusiness.business_id,
+            candidate.id,
+          );
+          await upsertConversationState(senderPhone, activeBusiness.business_id, null, null);
+          await whatsappClient.sendText(
+            senderPhone,
+            WHATSAPP_MESSAGES.customerHistory(candidate.name, statement),
+          );
+          await markMessageStatus(msg.id, 'done', { businessId: resolvedBusinessId });
+          return;
+        }
 
+        if (pendingAction.next_kind === 'update') {
+          await upsertConversationState(
+            senderPhone,
+            activeBusiness.business_id,
+            {
+              kind: 'confirm_update_customer',
+              business_id: activeBusiness.business_id,
+              customer_id: candidate.id,
+              current_name: candidate.name,
+              new_name: pendingAction.new_name ?? null,
+              phone: pendingAction.phone ?? null,
+              idempotency_key: pendingAction.idempotency_key,
+            },
+            new Date(now.getTime() + PENDING_ACTION_TTL_MS),
+          );
+          await sendConfirmWithOptionalTranscript(
+            senderPhone,
+            WHATSAPP_MESSAGES.confirmUpdateCustomer({
+              currentName: candidate.name,
+              newName: pendingAction.new_name ?? null,
+              phone: pendingAction.phone ?? null,
+              businessName: activeBusiness.business_name,
+            }),
+            null,
+          );
+          await markMessageStatus(msg.id, 'done', { businessId: resolvedBusinessId });
+          return;
+        }
+
+        // next_kind === 'tx'
+        const txType = pendingAction.transaction_type ?? 'CREDIT';
+        const txAmount = pendingAction.amount ?? '0.00';
         await upsertConversationState(
           senderPhone,
           activeBusiness.business_id,
-          confirmPending,
-          expiresAt,
+          {
+            kind: 'confirm_tx',
+            transaction_type: txType,
+            business_id: activeBusiness.business_id,
+            customer_id: candidate.id,
+            customer_name: candidate.name,
+            amount: txAmount,
+            description: pendingAction.description ?? null,
+            idempotency_key: pendingAction.idempotency_key,
+          },
+          new Date(now.getTime() + PENDING_ACTION_TTL_MS),
         );
-        await whatsappClient.sendButtons(
+        await sendConfirmWithOptionalTranscript(
           senderPhone,
           WHATSAPP_MESSAGES.confirmPendingAction({
-            actionType: confirmPending.transaction_type,
+            actionType: txType,
             customerName: candidate.name,
-            amount: confirmPending.amount,
+            amount: txAmount,
             businessName: activeBusiness.business_name,
           }),
-          [
-            { id: 'confirm_yes', title: 'Haan' },
-            { id: 'confirm_no', title: 'Nahi' },
-          ],
+          null,
         );
         await markMessageStatus(msg.id, 'done', { businessId: resolvedBusinessId });
         return;
       }
 
-      // 3. Deterministic command router
-      const commandText =
-        extracted.kind === 'text' ? extracted.value : (extracted.title ?? extracted.value);
-      const command = parseWhatsAppCommand(commandText);
-
-      // Ensure active_business_id is recorded cleanly
       if (convRow?.active_business_id !== activeBusiness.business_id) {
         await upsertConversationState(
           senderPhone,
@@ -539,147 +1177,103 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
         );
       }
 
-      switch (command.type) {
-        case 'MENU': {
-          await whatsappClient.sendText(
-            senderPhone,
-            WHATSAPP_MESSAGES.menu(activeBusiness.business_name, memberships.length >= 2),
-          );
-          break;
-        }
+      // 3. Voice note -> download & transcribe -> run same AI pipeline
+      let messageForAI: string;
+      let voiceTranscript: string | null = null;
 
-        case 'SWITCH_BUSINESS': {
-          if (memberships.length < 2) {
-            await whatsappClient.sendText(
-              senderPhone,
-              WHATSAPP_MESSAGES.businessSelected(activeBusiness.business_name),
-            );
-          } else {
-            await sendBusinessChooser(senderPhone, memberships);
-          }
-          break;
-        }
-
-        case 'DAILY_SUMMARY': {
-          const summary = await ledgerService.getDailySummary(activeBusiness.business_id);
-          await whatsappClient.sendText(
-            senderPhone,
-            WHATSAPP_MESSAGES.dailySummary(activeBusiness.business_name, summary),
-          );
-          break;
-        }
-
-        case 'BALANCE': {
-          const matches = await customerService.search(activeBusiness.business_id, {
-            q: command.query,
+      if (extracted.kind === 'audio') {
+        if (!mediaClient) {
+          await whatsappClient.sendText(senderPhone, WHATSAPP_MESSAGES.aiOutageFallback());
+          await markMessageStatus(msg.id, 'failed', {
+            businessId: resolvedBusinessId,
+            error: 'Media client not configured',
           });
-          if (matches.length === 0) {
-            await whatsappClient.sendText(
-              senderPhone,
-              WHATSAPP_MESSAGES.customerNotFound(command.query),
-            );
-          } else if (matches.length === 1 && matches[0]) {
-            await whatsappClient.sendText(
-              senderPhone,
-              WHATSAPP_MESSAGES.balanceSingle(matches[0].name, matches[0].balance),
-            );
-          } else {
-            await whatsappClient.sendText(
-              senderPhone,
-              WHATSAPP_MESSAGES.balanceMultiple(command.query, matches),
-            );
-          }
-          break;
+          return;
         }
 
-        case 'CREDIT':
-        case 'PAYMENT': {
-          const txType = command.type;
-          const matches = await customerService.search(activeBusiness.business_id, {
-            q: command.customerQuery,
-          });
-
-          if (matches.length === 0) {
-            await whatsappClient.sendText(
-              senderPhone,
-              WHATSAPP_MESSAGES.customerNotFound(command.customerQuery),
-            );
-            break;
-          }
-
-          if (matches.length === 1 && matches[0]) {
-            const customer = matches[0];
-            const confirmPending: PendingAction = {
-              kind: 'confirm_tx',
-              transaction_type: txType,
-              business_id: activeBusiness.business_id,
-              customer_id: customer.id,
-              customer_name: customer.name,
-              amount: command.amount,
-              idempotency_key: crypto.randomUUID(),
-            };
-            const expiresAt = new Date(now.getTime() + PENDING_ACTION_TTL_MS);
-
-            await upsertConversationState(
-              senderPhone,
-              activeBusiness.business_id,
-              confirmPending,
-              expiresAt,
-            );
-            await whatsappClient.sendButtons(
-              senderPhone,
-              WHATSAPP_MESSAGES.confirmPendingAction({
-                actionType: txType,
-                customerName: customer.name,
-                amount: command.amount,
-                businessName: activeBusiness.business_name,
-              }),
-              [
-                { id: 'confirm_yes', title: 'Haan' },
-                { id: 'confirm_no', title: 'Nahi' },
-              ],
-            );
-            break;
-          }
-
-          // Ambiguous customer match -> ask user to pick from list/buttons
-          const candidates = matches.slice(0, 10).map((m) => ({ id: m.id, name: m.name }));
-          const selectPending: PendingAction = {
-            kind: 'select_customer',
-            transaction_type: txType,
-            business_id: activeBusiness.business_id,
-            amount: command.amount,
-            candidates,
-          };
-          const expiresAt = new Date(now.getTime() + PENDING_ACTION_TTL_MS);
-
-          await upsertConversationState(
-            senderPhone,
-            activeBusiness.business_id,
-            selectPending,
-            expiresAt,
-          );
-          await whatsappClient.sendList(senderPhone, {
-            body: WHATSAPP_MESSAGES.selectCustomerForEntry({
-              actionLabel: txType === 'CREDIT' ? 'udhaar' : 'jama',
-              amount: command.amount,
-              query: command.customerQuery,
+        try {
+          const downloaded = await mediaClient.downloadMedia(extracted.mediaId);
+          voiceTranscript = await runWithAIBusinessContext(activeBusiness.business_id, () =>
+            aiProvider.transcribe({
+              audioBuffer: downloaded.buffer,
+              mimeType: downloaded.mimeType,
             }),
-            buttonText: 'Customer Chunein',
-            sectionTitle: 'Matching Customers',
-            rows: candidates.map((c) => ({
-              id: `cust:${c.id}`,
-              title: c.name,
-            })),
+          );
+          if (!voiceTranscript.trim()) {
+            await whatsappClient.sendText(
+              senderPhone,
+              WHATSAPP_MESSAGES.lowConfidenceClarification(),
+            );
+            await markMessageStatus(msg.id, 'done', { businessId: resolvedBusinessId });
+            return;
+          }
+          messageForAI = voiceTranscript.trim();
+        } catch (voiceErr) {
+          logger?.error({ err: voiceErr, messageId: msg.id }, 'Voice note processing failed');
+          await markMessageStatus(msg.id, 'failed', {
+            businessId: resolvedBusinessId,
+            error: 'Voice transcription failed',
           });
-          break;
+          await whatsappClient.sendText(senderPhone, WHATSAPP_MESSAGES.aiOutageFallback());
+          return;
         }
-
-        case 'UNKNOWN': {
-          await whatsappClient.sendText(senderPhone, WHATSAPP_MESSAGES.unknownCommand());
-          break;
-        }
+      } else {
+        messageForAI =
+          extracted.kind === 'text' ? extracted.value : (extracted.title ?? extracted.value);
       }
+
+      // Quick static menu shortcut without requiring AI tokens if exact "menu"/"help"
+      if (/^(menu|help|madad)$/i.test(messageForAI.trim())) {
+        await whatsappClient.sendText(
+          senderPhone,
+          WHATSAPP_MESSAGES.menu(activeBusiness.business_name, memberships.length >= 2),
+        );
+        await markMessageStatus(msg.id, 'done', { businessId: resolvedBusinessId });
+        return;
+      }
+
+      // 4. Fetch ONLY candidate customer names for this business (no IDs, no balances, no other tenants)
+      const namesRes = await pool.query<{ name: string }>(
+        `SELECT name
+         FROM public.customers
+         WHERE business_id = $1
+           AND archived_at IS NULL
+         ORDER BY name ASC
+         LIMIT 200`,
+        [activeBusiness.business_id],
+      );
+      const customerNames = namesRes.rows.map((r) => r.name);
+
+      // 5. Extract intent via AIProvider (with business_id bound only for backend ai_processing_logs)
+      let intentResult: IntentResult;
+      try {
+        intentResult = await runWithAIBusinessContext(activeBusiness.business_id, () =>
+          aiProvider.extractIntent(
+            {
+              message: messageForAI,
+              isVoiceTranscript: voiceTranscript !== null,
+            },
+            { customerNames },
+          ),
+        );
+      } catch (aiErr) {
+        logger?.error({ err: aiErr, messageId: msg.id }, 'AI intent extraction failed');
+        await markMessageStatus(msg.id, 'failed', {
+          businessId: resolvedBusinessId,
+          error: 'AI provider unavailable',
+        });
+        await whatsappClient.sendText(senderPhone, WHATSAPP_MESSAGES.aiOutageFallback());
+        return;
+      }
+
+      await handleIntentResult({
+        senderPhone,
+        messageId: msg.id,
+        activeBusiness,
+        memberships,
+        intentResult,
+        voiceTranscript,
+      });
 
       await markMessageStatus(msg.id, 'done', { businessId: resolvedBusinessId });
     } catch (error) {

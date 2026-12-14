@@ -16,10 +16,17 @@ import { requestIdMiddleware } from './middleware/requestId.js';
 import { createRequestLoggerMiddleware } from './middleware/requestLogger.js';
 import { createRequireAuth } from './middleware/requireAuth.js';
 import { createResolveBusiness } from './middleware/resolveBusiness.js';
+import { createAILogService } from './modules/ai/aiLogService.js';
+import { createGeminiProvider } from './modules/ai/geminiProvider.js';
+import type { AIProvider } from './modules/ai/types.js';
 import { createCustomerService } from './modules/khata/customerService.js';
 import { createLedgerService } from './modules/khata/ledgerService.js';
 import { createOnboardingService } from './modules/onboarding/service.js';
 import { createInboundWhatsAppProcessor } from './modules/whatsapp/inboundProcessor.js';
+import {
+  createWhatsAppMediaClient,
+  type WhatsAppMediaClient,
+} from './modules/whatsapp/mediaClient.js';
 import { createWhatsAppClient, type WhatsAppClient } from './modules/whatsapp/whatsappClient.js';
 import { createAuthRouter } from './routes/auth.js';
 import { createBusinessesRouter } from './routes/businesses.js';
@@ -40,6 +47,8 @@ export interface CreateAppDeps {
   verifyAuthToken?: VerifyAuthTokenFn;
   exchangeUserForSession?: ExchangeUserForSessionFn;
   whatsappClient?: WhatsAppClient;
+  aiProvider?: AIProvider;
+  mediaClient?: WhatsAppMediaClient;
   now?: () => Date;
   onWebhookProcessorReady?: (processor: ReturnType<typeof createInboundWhatsAppProcessor>) => void;
   registerExtraRoutes?: (app: Express) => void;
@@ -136,12 +145,20 @@ export function createApp(deps: CreateAppDeps): Express {
       now: deps.now,
     });
     const whatsappClient = deps.whatsappClient ?? createWhatsAppClient({ env, logger });
+    const aiLogService = createAILogService(deps.pool, logger);
+    const aiProvider = deps.aiProvider ?? createGeminiProvider({ env, aiLogService, logger });
+    const mediaClient = deps.mediaClient ?? createWhatsAppMediaClient({ env });
     const inboundProcessor = createInboundWhatsAppProcessor({
       pool: deps.pool,
       whatsappClient,
       onboardingService,
       customerService,
       ledgerService,
+      aiProvider,
+      mediaClient,
+      aiConfidenceThreshold: env.AI_CONFIDENCE_THRESHOLD,
+      maxTransactionAmountInr: env.MAX_TRANSACTION_AMOUNT_INR,
+      largeAmountConfirmThresholdInr: env.LARGE_AMOUNT_CONFIRM_THRESHOLD_INR,
       logger,
       now: deps.now,
     });

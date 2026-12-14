@@ -1,4 +1,5 @@
 import { parseDecimalToPaise, type CustomerWithBalance, type DailySummary } from '@hisabai/shared';
+import type { CustomerStatementResult } from '../khata/ledgerService.js';
 
 const IN_FORMATTER = new Intl.NumberFormat('en-IN');
 
@@ -19,17 +20,21 @@ export function formatInrAmount(rawAmount: string | number): string {
 }
 
 export const WHATSAPP_MESSAGES = {
+  withTranscriptPreview(transcript: string, body: string): string {
+    return `Aapka voice note: "${transcript}"\n\n${body}`;
+  },
+
   menu(businessName: string, canSwitchBusiness: boolean): string {
     const switchHint = canSwitchBusiness ? '\n- "business badlo" — dukaan/dairy badlein' : '';
     return (
       [
         `*${businessName}* — HisabAI Menu`,
-        'Aap yeh commands likh sakte hain:',
-        '- "udhaar <naam> <amount>" — udhaar jodein',
-        '- "jama <naam> <amount>" — payment darj karein',
-        '- "balance <naam>" — customer ka baaki dekhein',
-        '- "aaj ka hisab" / "hisab" — aaj ki report dekhein',
-        '- "menu" — yeh madad dubara dekhein',
+        'Aap natural Hindi/Hinglish mein text ya voice note bhej sakte hain:',
+        '- "Ramesh ko 500 udhaar likho" — udhaar jodein',
+        '- "Ramesh ne 300 jama kar diye" — payment darj karein',
+        '- "Ramesh ka balance kitna hai" — baaki dekhein',
+        '- "Ramesh ka khata dikhao" — statement dekhein',
+        '- "aaj ka hisab" — aaj ki report dekhein',
       ].join('\n') + switchHint
     );
   },
@@ -39,11 +44,54 @@ export const WHATSAPP_MESSAGES = {
   },
 
   businessSelected(businessName: string): string {
-    return `"${businessName}" select ho gaya! Ab aap udhaar, jama, ya balance likh sakte hain. ("menu" likhein madad ke liye.)`;
+    return `"${businessName}" select ho gaya! Ab aap Hindi/Hinglish mein hisab likh ya pooch sakte hain.`;
   },
 
   customerNotFound(query: string): string {
-    return `"${query}" naam ka koi customer is business mein nahi mila. Kripya sahi naam check karein ya pehle customer jodein.`;
+    return `"${query}" naam ka koi customer is business mein nahi mila. Kripya sahi naam check karein ya pehle customer add karein.`;
+  },
+
+  offerCreateCustomerAndTx(params: {
+    customerName: string;
+    actionType: 'CREDIT' | 'PAYMENT';
+    amount: string;
+    businessName: string;
+  }): string {
+    const label = params.actionType === 'CREDIT' ? 'udhaar' : 'jama';
+    return `*${params.businessName}*: "${params.customerName}" naam ka customer nahi mila. Kya naya customer banakar ${formatInrAmount(params.amount)} ${label} likh doon?`;
+  },
+
+  confirmAddCustomer(params: {
+    customerName: string;
+    phone?: string | null;
+    businessName: string;
+  }): string {
+    const phoneNote = params.phone ? ` (${params.phone})` : '';
+    return `*${params.businessName}*: Naya customer "${params.customerName}"${phoneNote} add karein?`;
+  },
+
+  customerCreated(customerName: string): string {
+    return `Done! Naya customer "${customerName}" add ho gaya.`;
+  },
+
+  confirmUpdateCustomer(params: {
+    currentName: string;
+    newName?: string | null;
+    phone?: string | null;
+    businessName: string;
+  }): string {
+    const changes: string[] = [];
+    if (params.newName) {
+      changes.push(`naam -> "${params.newName}"`);
+    }
+    if (params.phone) {
+      changes.push(`phone -> ${params.phone}`);
+    }
+    return `*${params.businessName}*: "${params.currentName}" ko update karein (${changes.join(', ')})?`;
+  },
+
+  customerUpdated(customerName: string): string {
+    return `Done! "${customerName}" ki details update ho gayi hain.`;
   },
 
   balanceSingle(customerName: string, balance: string): string {
@@ -53,9 +101,7 @@ export const WHATSAPP_MESSAGES = {
       return `${customerName} par ${formatted} baaki hai.`;
     }
     if (paise < 0n) {
-      const absFormatted = formatInrAmount((-paise).toString().slice(0, -2) || '0');
       const exactAbs = formatInrAmount(balance.replace(/^-/, ''));
-      void absFormatted;
       return `${customerName} ka ${exactAbs} advance jama hai.`;
     }
     return `${customerName} ka hisab clear hai (₹0).`;
@@ -68,32 +114,60 @@ export const WHATSAPP_MESSAGES = {
     return `"${query}" se milte-julte ${matches.length} customers mile:\n${lines.join('\n')}`;
   },
 
-  selectCustomerForEntry(params: {
-    actionLabel: 'udhaar' | 'jama';
-    amount: string;
-    query: string;
-  }): string {
-    return `"${params.query}" naam ke kai customers hain. ${formatInrAmount(params.amount)} ka ${params.actionLabel} kis customer ke naam likhna hai?`;
+  customerHistory(customerName: string, statement: CustomerStatementResult): string {
+    const recent = statement.entries.slice(-5);
+    if (recent.length === 0) {
+      return `${customerName} ka abhi koi khata transaction nahi hai. Current balance: ${formatInrAmount(statement.current_balance)}.`;
+    }
+    const lines = recent.map((entry) => {
+      const dateOnly = entry.created_at.slice(0, 10);
+      return `- ${dateOnly} [${entry.entry_type}] ${formatInrAmount(entry.amount)}${entry.description ? ` (${entry.description})` : ''}`;
+    });
+    return [
+      `*${customerName}* — Khata History`,
+      ...lines,
+      `Current Balance: ${formatInrAmount(statement.current_balance)}`,
+    ].join('\n');
+  },
+
+  selectCustomerForAction(params: { actionLabel: string; query: string }): string {
+    return `"${params.query}" naam ke kai customers hain. ${params.actionLabel} ke liye sahi customer chunein:`;
   },
 
   confirmPendingAction(params: {
-    actionType: 'CREDIT' | 'PAYMENT';
-    customerName: string;
+    actionType: 'CREDIT' | 'PAYMENT' | 'SALE' | 'ADJUSTMENT';
+    customerName: string | null;
     amount: string;
     businessName: string;
+    isLargeAmount?: boolean;
   }): string {
-    const label = params.actionType === 'CREDIT' ? 'udhaar' : 'jama';
-    return `*${params.businessName}*: ${params.customerName} ke khate mein ${formatInrAmount(params.amount)} ${label} likhein? (5 min mein confirm karein)`;
+    const labelMap = {
+      CREDIT: 'udhaar',
+      PAYMENT: 'jama',
+      SALE: 'cash bikri',
+      ADJUSTMENT: 'adjustment',
+    } as const;
+    const prefix = params.isLargeAmount ? 'Dhyan dein (badi rakam): ' : '';
+    const target = params.customerName ? `${params.customerName} ko ` : '';
+    return `${prefix}*${params.businessName}*: ${target}${formatInrAmount(params.amount)} ${labelMap[params.actionType]} likhun?`;
   },
 
   transactionSaved(params: {
-    actionType: 'CREDIT' | 'PAYMENT';
-    customerName: string;
+    actionType: 'CREDIT' | 'PAYMENT' | 'SALE' | 'ADJUSTMENT';
+    customerName: string | null;
     amount: string;
-    newBalance: string;
+    newBalance: string | null;
   }): string {
-    const label = params.actionType === 'CREDIT' ? 'udhaar' : 'jama';
-    return `Done! ${params.customerName} ka ${formatInrAmount(params.amount)} ${label} save ho gaya. Naya balance: ${formatInrAmount(params.newBalance)}.`;
+    const labelMap = {
+      CREDIT: 'udhaar',
+      PAYMENT: 'jama',
+      SALE: 'cash bikri',
+      ADJUSTMENT: 'adjustment',
+    } as const;
+    const target = params.customerName ? `${params.customerName} ka ` : '';
+    const balPart =
+      params.newBalance !== null ? ` Naya balance: ${formatInrAmount(params.newBalance)}.` : '';
+    return `Done! ${target}${formatInrAmount(params.amount)} ${labelMap[params.actionType]} save ho gaya.${balPart}`;
   },
 
   actionCancelled(): string {
@@ -119,12 +193,28 @@ export const WHATSAPP_MESSAGES = {
     ].join('\n');
   },
 
-  audioNotSupportedYet(): string {
-    return 'Voice note mil gaya hai! Voice samajhne ka AI feature jaldi aayega — filhaal text mein likhein, jaise "udhaar Ramesh 500" ya "menu".';
+  reminderNotSupportedYet(): string {
+    return 'Customer ko reminder bhejne ka feature agle update mein aayega. Abhi aap balance check ya udhaar/jama likh sakte hain.';
+  },
+
+  lowConfidenceClarification(): string {
+    return 'Aapka message thoda saaf nahi tha. Kripya dubara likhein (jaise: "Ramesh ko 500 udhaar likho" ya "Ramesh ne 300 diye").';
+  },
+
+  invalidAmount(maxInr: number): string {
+    return `Kripya sahi rakam batayein (₹0 se zyada aur ${formatInrAmount(maxInr)} tak, maximum 2 decimal ke saath).`;
+  },
+
+  roleDeniedForAdjustment(): string {
+    return 'Maaf kijiye, adjustment sirf owner ya manager hi kar sakte hain.';
+  },
+
+  aiOutageFallback(): string {
+    return 'Maaf kijiye, abhi AI assistant thoda busy hai. Koi entry save nahi hui hai — kripya thodi der baad dubara message bhejein.';
   },
 
   unknownCommand(): string {
-    return 'Yeh command samajh nahi aayi. Sahi tarike ke liye "menu" likhein (jaise: "udhaar Ramesh 500", "jama Ramesh 300", "balance Ramesh", "hisab").';
+    return 'Yeh baat samajh nahi aayi. Aap likh sakte hain: "Ramesh ko 500 udhaar likho", "Ramesh ne 300 jama kiye", "Ramesh ka balance", ya "aaj ka hisab".';
   },
 
   friendlyFailure(): string {
