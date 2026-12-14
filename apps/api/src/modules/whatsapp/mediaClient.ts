@@ -28,6 +28,7 @@ export function createWhatsAppMediaClient(deps: MediaClientDeps): WhatsAppMediaC
         headers: {
           Authorization: `Bearer ${env.WHATSAPP_ACCESS_TOKEN}`,
         },
+        signal: AbortSignal.timeout(15_000),
       });
 
       if (!metaResponse.ok) {
@@ -47,6 +48,7 @@ export function createWhatsAppMediaClient(deps: MediaClientDeps): WhatsAppMediaC
         headers: {
           Authorization: `Bearer ${env.WHATSAPP_ACCESS_TOKEN}`,
         },
+        signal: AbortSignal.timeout(20_000),
       });
 
       if (!mediaResponse.ok) {

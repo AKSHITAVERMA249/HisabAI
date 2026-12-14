@@ -16,6 +16,17 @@ export function createRequireEntitlement(
         return;
       }
 
+      if (req.business.status === 'suspended') {
+        next(
+          new AppError(
+            403,
+            'FORBIDDEN',
+            'This business is temporarily suspended. Please contact support.',
+          ),
+        );
+        return;
+      }
+
       const decision = await subscriptionService.checkEntitlement(req.business.id, {
         kind: actionKind,
       });

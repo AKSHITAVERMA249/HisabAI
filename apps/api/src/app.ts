@@ -16,7 +16,7 @@ import {
   type VerifyAuthTokenFn,
 } from './lib/supabase.js';
 import { AppError, createErrorHandler } from './middleware/errorHandler.js';
-import { initWebhookRawBody, rawBodyVerify } from './middleware/rawBody.js';
+import { initWebhookRawBody, isWebhookPath, rawBodyVerify } from './middleware/rawBody.js';
 import { requestIdMiddleware } from './middleware/requestId.js';
 import { createRequestLoggerMiddleware } from './middleware/requestLogger.js';
 import { createRequireAuth } from './middleware/requireAuth.js';
@@ -94,6 +94,7 @@ export function createApp(deps: CreateAppDeps): Express {
     }));
 
   const app = express();
+  app.set('trust proxy', 1);
 
   // 1. Request ID middleware
   app.use(requestIdMiddleware);
@@ -120,11 +121,12 @@ export function createApp(deps: CreateAppDeps): Express {
   };
   app.use(cors(corsOptions));
 
-  // 5. Rate limiter
+  // 5. Rate limiter (webhooks use dedicated webhookLimiter below)
   app.use(
     rateLimit({
       windowMs: env.RATE_LIMIT_WINDOW_MS,
       limit: env.RATE_LIMIT_MAX_REQUESTS,
+      skip: (req) => isWebhookPath(req.originalUrl || req.url),
       standardHeaders: 'draft-7',
       legacyHeaders: false,
       handler(req, res) {

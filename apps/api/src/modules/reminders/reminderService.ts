@@ -225,7 +225,7 @@ export function createReminderService(deps: ReminderServiceDeps) {
       };
     }
 
-    if (row.business_status !== 'active') {
+    if (row.business_status === 'suspended') {
       return {
         eligible: false,
         reason: 'business_suspended',
@@ -844,7 +844,7 @@ export function createReminderService(deps: ReminderServiceDeps) {
        FROM public.business_reminder_settings s
        INNER JOIN public.businesses b ON b.id = s.business_id
        WHERE s.auto_reminders_enabled = true
-         AND b.status = 'active'`,
+         AND b.status <> 'suspended'`,
     );
 
     for (const settings of settingsRes.rows) {

@@ -507,6 +507,14 @@ describe('SPEC 07 Super Admin RBAC, TOTP MFA, Support Grants & Suspension integr
 
     expect(waRecorder.texts.at(-1)?.body).toContain('temporarily suspend');
 
+    const apiWhileSuspended = await request(app)
+      .post('/api/customers')
+      .set('Authorization', `Bearer ${regularUser.aal1Token}`)
+      .set('x-business-id', tenantBizId)
+      .send({ name: 'Suspended Attempt' });
+    expect(apiWhileSuspended.status).toBe(403);
+    expect(String(apiWhileSuspended.body?.error?.message ?? '')).toContain('suspended');
+
     const activateRes = await request(app)
       .post(`/api/admin/tenants/${tenantBizId}/activate`)
       .set('Authorization', `Bearer ${superAdminUser.aal2Token}`)

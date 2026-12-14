@@ -48,14 +48,12 @@ export function ReportsPage() {
       .getCustomers(accessToken, activeBusinessId, { limit: 100, offset: 0 })
       .then((res) => {
         setCustomers(res.customers);
-        if (!selectedCustomerId && res.customers[0]) {
-          setSelectedCustomerId(res.customers[0].id);
-        }
+        setSelectedCustomerId((prev) => prev || res.customers[0]?.id || '');
       })
       .catch(() => {
         // Handled by main tab fetch if critical
       });
-  }, [accessToken, activeBusinessId, selectedCustomerId]);
+  }, [accessToken, activeBusinessId]);
 
   const loadActiveTab = useCallback(async () => {
     if (!accessToken || !activeBusinessId) {

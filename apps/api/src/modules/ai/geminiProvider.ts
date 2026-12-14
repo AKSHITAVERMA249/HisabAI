@@ -146,6 +146,7 @@ export function createGeminiProvider(deps: GeminiProviderDeps): AIProvider {
         'x-goog-api-key': env.GEMINI_API_KEY,
       },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(15_000),
     });
 
     if (!response.ok) {

@@ -547,17 +547,6 @@ export function createDairyService(deps: DairyServiceDeps) {
           // ignore rollback error
         }
         if (isPgUniqueViolation(error)) {
-          const constraint =
-            typeof error === 'object' && error !== null && 'constraint' in error
-              ? String((error as { constraint?: unknown }).constraint ?? '')
-              : '';
-          if (constraint.includes('idx_milk_records_unique_session')) {
-            throw new AppError(
-              409,
-              'CONFLICT',
-              `Milk entry already exists for ${recordDate} (${input.session})`,
-            );
-          }
           const retry = await pool.query<{ id: string }>(
             `SELECT id
              FROM public.milk_records
@@ -570,6 +559,17 @@ export function createDairyService(deps: DairyServiceDeps) {
             if (existing) {
               return { record: existing, deduplicated: true };
             }
+          }
+          const constraint =
+            typeof error === 'object' && error !== null && 'constraint' in error
+              ? String((error as { constraint?: unknown }).constraint ?? '')
+              : '';
+          if (constraint.includes('idx_milk_records_unique_session')) {
+            throw new AppError(
+              409,
+              'CONFLICT',
+              `Milk entry already exists for ${recordDate} (${input.session})`,
+            );
           }
           throw new AppError(409, 'CONFLICT', 'Duplicate milk record');
         }

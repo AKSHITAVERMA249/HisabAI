@@ -109,6 +109,13 @@ export function createBusinessesRouter({
     async (req, res) => {
       const parsedBody = UpdateBusinessBodySchema.parse(req.body);
       const currentBusiness = req.business!;
+      if (currentBusiness.status === 'suspended') {
+        throw new AppError(
+          403,
+          'FORBIDDEN',
+          'This business is temporarily suspended. Please contact support.',
+        );
+      }
       const actor = req.user!;
       const role = req.role!;
 

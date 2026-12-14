@@ -874,5 +874,41 @@ describe('SPEC 08 Reminders and Payments acceptance integration', () => {
       .set('Authorization', `Bearer ${env.INTERNAL_REMINDERS_TOKEN}`);
     expect(runDupRes.status).toBe(200);
     expect(whatsappRecorder.sent.some((m) => m.to === deepakPhone)).toBe(false);
+
+    // 6. Trial businesses are allowed reminders; suspended businesses are blocked
+    await ledgerService.addCredit(
+      { businessId: businessAId, actorId: ownerAId, role: 'owner' },
+      {
+        customerId: kiranId,
+        amount: '150.00',
+        description: 'Trial reminder check',
+        idempotencyKey: `s08-kiran-trial-${runSuffix}`,
+      },
+    );
+    await pool.query(`UPDATE public.businesses SET status = 'trial' WHERE id = $1`, [businessAId]);
+    const trialReminderRes = await request(app)
+      .post('/api/reminders')
+      .set('Authorization', `Bearer ${ownerAToken}`)
+      .set('x-business-id', businessAId)
+      .send({
+        customer_id: kiranId,
+        reminder_type: 'manual',
+      });
+    expect(trialReminderRes.status).toBe(201);
+    expect(trialReminderRes.body.dispatch.sent).toBe(true);
+
+    await pool.query(`UPDATE public.businesses SET status = 'suspended' WHERE id = $1`, [
+      businessAId,
+    ]);
+    const suspendedReminderRes = await request(app)
+      .post('/api/reminders')
+      .set('Authorization', `Bearer ${ownerAToken}`)
+      .set('x-business-id', businessAId)
+      .send({
+        customer_id: deepakId,
+        reminder_type: 'manual',
+      });
+    expect(suspendedReminderRes.status).toBe(403);
+    await pool.query(`UPDATE public.businesses SET status = 'active' WHERE id = $1`, [businessAId]);
   });
 });

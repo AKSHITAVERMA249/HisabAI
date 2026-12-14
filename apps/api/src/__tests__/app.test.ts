@@ -130,6 +130,36 @@ describe('API app foundation', () => {
     expect(parsedError.error.requestId).toBeDefined();
   });
 
+  it('trusts single reverse-proxy X-Forwarded-For and skips global limiter on webhook routes', async () => {
+    const app = createApp({
+      env: createTestEnv({ RATE_LIMIT_MAX_REQUESTS: '1', RATE_LIMIT_WINDOW_MS: '60000' }),
+      checkDb: async () => ({ connected: true, latencyMs: 1 }),
+      registerExtraRoutes(extraApp) {
+        extraApp.post('/api/webhooks/ping', (_req, res) => {
+          res.status(200).json({ ok: true });
+        });
+      },
+    });
+
+    // Different proxied clients get separate rate-limit buckets via trust proxy
+    const clientA1 = await request(app).get('/health').set('X-Forwarded-For', '203.0.113.10');
+    const clientB1 = await request(app).get('/health').set('X-Forwarded-For', '203.0.113.11');
+    const clientA2 = await request(app).get('/health').set('X-Forwarded-For', '203.0.113.10');
+    expect(clientA1.status).toBe(200);
+    expect(clientB1.status).toBe(200);
+    expect(clientA2.status).toBe(429);
+
+    // Webhook routes bypass the low global rate limiter
+    const wh1 = await request(app)
+      .post('/api/webhooks/ping')
+      .set('X-Forwarded-For', '198.51.100.1');
+    const wh2 = await request(app)
+      .post('/api/webhooks/ping')
+      .set('X-Forwarded-For', '198.51.100.1');
+    expect(wh1.status).toBe(200);
+    expect(wh2.status).toBe(200);
+  });
+
   it('captures rawBody strictly on webhook routes and handles empty webhook bodies', async () => {
     expect(isWebhookPath('/webhooks')).toBe(true);
     expect(isWebhookPath('/webhooks/whatsapp')).toBe(true);
