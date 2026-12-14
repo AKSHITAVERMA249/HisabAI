@@ -57,6 +57,12 @@ const rawApiEnvSchema = z.object({
   MAGIC_LINK_RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(900_000),
   MAGIC_LINK_RATE_LIMIT_MAX_REQUESTS: z.coerce.number().int().positive().default(10),
   MAX_TRANSACTION_AMOUNT_INR: z.coerce.number().int().positive().default(1_000_000),
+  WHATSAPP_VERIFY_TOKEN: z.string().min(1),
+  WHATSAPP_APP_SECRET: z.string().min(1),
+  WHATSAPP_ACCESS_TOKEN: z.string().min(1),
+  WHATSAPP_PHONE_NUMBER_ID: z.string().min(1),
+  WHATSAPP_API_VERSION: z.string().min(1).default('v21.0'),
+  WHATSAPP_API_BASE_URL: z.string().url().default('https://graph.facebook.com'),
   DATABASE_URL: z.string().url(),
   SUPABASE_URL: z.string().url(),
   SUPABASE_ANON_KEY: z.string().min(1),
@@ -77,6 +83,12 @@ export interface ApiEnv {
   MAGIC_LINK_RATE_LIMIT_WINDOW_MS: number;
   MAGIC_LINK_RATE_LIMIT_MAX_REQUESTS: number;
   MAX_TRANSACTION_AMOUNT_INR: number;
+  WHATSAPP_VERIFY_TOKEN: string;
+  WHATSAPP_APP_SECRET: string;
+  WHATSAPP_ACCESS_TOKEN: string;
+  WHATSAPP_PHONE_NUMBER_ID: string;
+  WHATSAPP_API_VERSION: string;
+  WHATSAPP_API_BASE_URL: string;
   DATABASE_URL: string;
   SUPABASE_URL: string;
   SUPABASE_ANON_KEY: string;
@@ -99,6 +111,12 @@ export function parseEnv(raw: Record<string, string | undefined>): ApiEnv {
     MAGIC_LINK_RATE_LIMIT_WINDOW_MS: parsed.MAGIC_LINK_RATE_LIMIT_WINDOW_MS,
     MAGIC_LINK_RATE_LIMIT_MAX_REQUESTS: parsed.MAGIC_LINK_RATE_LIMIT_MAX_REQUESTS,
     MAX_TRANSACTION_AMOUNT_INR: parsed.MAX_TRANSACTION_AMOUNT_INR,
+    WHATSAPP_VERIFY_TOKEN: parsed.WHATSAPP_VERIFY_TOKEN,
+    WHATSAPP_APP_SECRET: parsed.WHATSAPP_APP_SECRET,
+    WHATSAPP_ACCESS_TOKEN: parsed.WHATSAPP_ACCESS_TOKEN,
+    WHATSAPP_PHONE_NUMBER_ID: parsed.WHATSAPP_PHONE_NUMBER_ID,
+    WHATSAPP_API_VERSION: parsed.WHATSAPP_API_VERSION,
+    WHATSAPP_API_BASE_URL: parsed.WHATSAPP_API_BASE_URL.replace(/\/+$/, ''),
     DATABASE_URL: parsed.DATABASE_URL,
     SUPABASE_URL: parsed.SUPABASE_URL,
     SUPABASE_ANON_KEY: parsed.SUPABASE_ANON_KEY,

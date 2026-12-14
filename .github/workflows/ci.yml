@@ -48,6 +48,10 @@ jobs:
             echo "VITE_API_BASE_URL=http://localhost:3001"
             echo "API_PUBLIC_URL=http://localhost:3001"
             echo "WEB_APP_URL=http://localhost:5173"
+            echo "WHATSAPP_VERIFY_TOKEN=hisabai-ci-verify-token"
+            echo "WHATSAPP_APP_SECRET=hisabai-ci-app-secret"
+            echo "WHATSAPP_ACCESS_TOKEN=hisabai-ci-access-token"
+            echo "WHATSAPP_PHONE_NUMBER_ID=123456789012345"
           } >> "$GITHUB_ENV"
 
       - name: Lint
