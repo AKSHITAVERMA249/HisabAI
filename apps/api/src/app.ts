@@ -15,6 +15,7 @@ import { initWebhookRawBody, rawBodyVerify } from './middleware/rawBody.js';
 import { requestIdMiddleware } from './middleware/requestId.js';
 import { createRequestLoggerMiddleware } from './middleware/requestLogger.js';
 import { createRequireAuth } from './middleware/requireAuth.js';
+import { createRequireInternalToken } from './middleware/requireInternalToken.js';
 import { createRequirePlatformAdmin } from './middleware/requirePlatformAdmin.js';
 import { createResolveBusiness } from './middleware/resolveBusiness.js';
 import { createAdminService } from './modules/admin/adminService.js';
@@ -24,6 +25,10 @@ import type { AIProvider } from './modules/ai/types.js';
 import { createCustomerService } from './modules/khata/customerService.js';
 import { createLedgerService } from './modules/khata/ledgerService.js';
 import { createOnboardingService } from './modules/onboarding/service.js';
+import { createMockPaymentProvider } from './modules/payments/mockProvider.js';
+import { createPaymentService } from './modules/payments/paymentService.js';
+import type { PaymentProvider } from './modules/payments/types.js';
+import { createReminderService } from './modules/reminders/reminderService.js';
 import { createInboundWhatsAppProcessor } from './modules/whatsapp/inboundProcessor.js';
 import {
   createWhatsAppMediaClient,
@@ -37,6 +42,8 @@ import { createCustomersRouter } from './routes/customers.js';
 import { createHealthRouter } from './routes/health.js';
 import { createLedgerRouter, createReportsRouter } from './routes/ledger.js';
 import { createMeRouter } from './routes/me.js';
+import { createPaymentsRouter } from './routes/payments.js';
+import { createInternalRemindersRouter, createRemindersRouter } from './routes/reminders.js';
 import { createTransactionsRouter } from './routes/transactions.js';
 import { createWebhooksRouter } from './routes/webhooks.js';
 import type { DbPoolLike } from './services/auditLog.js';
@@ -52,6 +59,7 @@ export interface CreateAppDeps {
   whatsappClient?: WhatsAppClient;
   aiProvider?: AIProvider;
   mediaClient?: WhatsAppMediaClient;
+  paymentProvider?: PaymentProvider;
   now?: () => Date;
   onWebhookProcessorReady?: (processor: ReturnType<typeof createInboundWhatsAppProcessor>) => void;
   registerExtraRoutes?: (app: Express) => void;
@@ -149,6 +157,27 @@ export function createApp(deps: CreateAppDeps): Express {
       now: deps.now,
     });
     const whatsappClient = deps.whatsappClient ?? createWhatsAppClient({ env, logger });
+    const paymentProvider =
+      deps.paymentProvider ??
+      createMockPaymentProvider({
+        apiPublicUrl: env.API_PUBLIC_URL,
+        webhookSecret: env.PAYMENT_WEBHOOK_SECRET,
+      });
+    const paymentService = createPaymentService({
+      pool: deps.pool,
+      paymentProvider,
+      ledgerService,
+      logger,
+      now: deps.now,
+    });
+    const reminderService = createReminderService({
+      pool: deps.pool,
+      ledgerService,
+      paymentService,
+      whatsappClient,
+      logger,
+      now: deps.now,
+    });
     const aiLogService = createAILogService(deps.pool, logger);
     const aiProvider = deps.aiProvider ?? createGeminiProvider({ env, aiLogService, logger });
     const mediaClient = deps.mediaClient ?? createWhatsAppMediaClient({ env });
@@ -158,6 +187,7 @@ export function createApp(deps: CreateAppDeps): Express {
       onboardingService,
       customerService,
       ledgerService,
+      reminderService,
       aiProvider,
       mediaClient,
       aiConfidenceThreshold: env.AI_CONFIDENCE_THRESHOLD,
@@ -168,7 +198,7 @@ export function createApp(deps: CreateAppDeps): Express {
     });
     deps.onWebhookProcessorReady?.(inboundProcessor);
 
-    app.use(createWebhooksRouter({ env, inboundProcessor }));
+    app.use(createWebhooksRouter({ env, inboundProcessor, paymentService }));
     app.use(createAuthRouter({ env, consumeMagicLink: magicLinkService.consumeMagicLink }));
     app.use(createMeRouter({ pool: deps.pool, requireAuth }));
     app.use(createBusinessesRouter({ pool: deps.pool, requireAuth, resolveBusiness }));
@@ -192,6 +222,23 @@ export function createApp(deps: CreateAppDeps): Express {
       requireAuth,
       resolveBusiness,
       createReportsRouter({ ledgerService, customerService }),
+    );
+    app.use(
+      '/api/reminders',
+      requireAuth,
+      resolveBusiness,
+      createRemindersRouter({ reminderService }),
+    );
+    app.use(
+      '/api/payments',
+      requireAuth,
+      resolveBusiness,
+      createPaymentsRouter({ paymentService }),
+    );
+    app.use(
+      '/api/internal/reminders',
+      createRequireInternalToken(env.INTERNAL_REMINDERS_TOKEN),
+      createInternalRemindersRouter({ reminderService }),
     );
 
     const adminService = createAdminService({

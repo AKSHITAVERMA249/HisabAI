@@ -18,6 +18,7 @@ import type { AIProvider } from '../ai/types.js';
 import type { createCustomerService } from '../khata/customerService.js';
 import type { createLedgerService } from '../khata/ledgerService.js';
 import type { createOnboardingService } from '../onboarding/service.js';
+import type { createReminderService } from '../reminders/reminderService.js';
 import { formatInrAmount, WHATSAPP_MESSAGES } from './formatter.js';
 import type { WhatsAppMediaClient } from './mediaClient.js';
 import type { WhatsAppClient } from './whatsappClient.js';
@@ -63,9 +64,18 @@ const PendingConfirmUpdateCustomerSchema = z.object({
   idempotency_key: z.string(),
 });
 
+const PendingConfirmSendReminderSchema = z.object({
+  kind: z.literal('confirm_send_reminder'),
+  business_id: z.string().uuid(),
+  customer_id: z.string().uuid(),
+  customer_name: z.string(),
+  amount: z.string(),
+  idempotency_key: z.string(),
+});
+
 const PendingSelectCustomerSchema = z.object({
   kind: z.literal('select_customer'),
-  next_kind: z.enum(['tx', 'history', 'update']),
+  next_kind: z.enum(['tx', 'history', 'update', 'reminder']),
   transaction_type: z.enum(['CREDIT', 'PAYMENT']).optional(),
   business_id: z.string().uuid(),
   amount: z.string().optional(),
@@ -86,6 +96,7 @@ const PendingActionSchema = z.discriminatedUnion('kind', [
   PendingConfirmCreateAndTxSchema,
   PendingConfirmAddCustomerSchema,
   PendingConfirmUpdateCustomerSchema,
+  PendingConfirmSendReminderSchema,
   PendingSelectCustomerSchema,
 ]);
 
@@ -113,6 +124,7 @@ export interface InboundProcessorDeps {
   onboardingService: ReturnType<typeof createOnboardingService>;
   customerService: ReturnType<typeof createCustomerService>;
   ledgerService: ReturnType<typeof createLedgerService>;
+  reminderService?: ReturnType<typeof createReminderService>;
   aiProvider: AIProvider;
   mediaClient?: WhatsAppMediaClient;
   aiConfidenceThreshold?: number;
@@ -203,6 +215,24 @@ function isCancelResponse(extracted: ExtractedInbound): boolean {
   return false;
 }
 
+const CUSTOMER_OPTOUT_KEYWORDS = new Set([
+  'stop',
+  'stopall',
+  'unsubscribe',
+  'band karo',
+  'reminder band karo',
+  'reminders band karo',
+  'stop reminders',
+]);
+
+function isCustomerOptOutMessage(extracted: ExtractedInbound): boolean {
+  if (extracted.kind !== 'text') {
+    return false;
+  }
+  const normalized = extracted.value.trim().toLowerCase().replace(/\s+/g, ' ');
+  return CUSTOMER_OPTOUT_KEYWORDS.has(normalized);
+}
+
 export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
   const {
     pool,
@@ -210,6 +240,7 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
     onboardingService,
     customerService,
     ledgerService,
+    reminderService,
     aiProvider,
     mediaClient,
     logger,
@@ -455,7 +486,99 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
       };
     }
 
+    if (pending.kind === 'confirm_send_reminder') {
+      if (!reminderService) {
+        return {
+          businessId: verified.business_id,
+          replyText: WHATSAPP_MESSAGES.reminderNotSupportedYet(),
+        };
+      }
+
+      const result = await reminderService.createAndSendManualReminder({
+        businessId: verified.business_id,
+        customerId: pending.customer_id,
+        actorId: verified.user_id,
+        includePaymentLink: true,
+      });
+
+      return {
+        businessId: verified.business_id,
+        replyText: result.sent
+          ? WHATSAPP_MESSAGES.reminderSent({
+              customerName: pending.customer_name,
+              amount: result.amount,
+              paymentUrl: result.paymentUrl,
+            })
+          : WHATSAPP_MESSAGES.reminderIneligible({
+              customerName: pending.customer_name,
+              reason: result.reason ?? result.status,
+              balance: result.amount,
+            }),
+      };
+    }
+
     throw new Error('Invalid pending action kind');
+  }
+
+  async function promptManualReminderConfirmation(params: {
+    senderPhone: string;
+    businessId: string;
+    businessName: string;
+    customerId: string;
+    customerName: string;
+    idempotencyKey: string;
+    voiceTranscript: string | null;
+  }): Promise<void> {
+    if (!reminderService) {
+      await whatsappClient.sendText(
+        params.senderPhone,
+        WHATSAPP_MESSAGES.reminderNotSupportedYet(),
+      );
+      return;
+    }
+
+    const now = nowFn();
+    const eligibility = await reminderService.checkEligibility({
+      businessId: params.businessId,
+      customerId: params.customerId,
+      now,
+    });
+
+    if (!eligibility.eligible) {
+      await whatsappClient.sendText(
+        params.senderPhone,
+        WHATSAPP_MESSAGES.reminderIneligible({
+          customerName: params.customerName,
+          reason: eligibility.reason ?? 'ineligible',
+          balance: eligibility.balance,
+        }),
+      );
+      return;
+    }
+
+    await upsertConversationState(
+      params.senderPhone,
+      params.businessId,
+      {
+        kind: 'confirm_send_reminder',
+        business_id: params.businessId,
+        customer_id: params.customerId,
+        customer_name: params.customerName,
+        amount: eligibility.balance,
+        idempotency_key: params.idempotencyKey,
+      },
+      new Date(now.getTime() + PENDING_ACTION_TTL_MS),
+    );
+
+    await sendConfirmWithOptionalTranscript(
+      params.senderPhone,
+      WHATSAPP_MESSAGES.confirmSendReminder({
+        customerName: params.customerName,
+        balance: eligibility.balance,
+        businessName: params.businessName,
+      }),
+      params.voiceTranscript,
+    );
   }
 
   async function handleIntentResult(params: {
@@ -525,7 +648,58 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
       }
 
       case 'send_reminder': {
-        await whatsappClient.sendText(senderPhone, WHATSAPP_MESSAGES.reminderNotSupportedYet());
+        if (!reminderService) {
+          await whatsappClient.sendText(senderPhone, WHATSAPP_MESSAGES.reminderNotSupportedYet());
+          return;
+        }
+        const query = intentResult.customer_name?.trim();
+        if (!query) {
+          await whatsappClient.sendText(
+            senderPhone,
+            intentResult.clarification_question ?? 'Kis customer ko payment reminder bhejna hai?',
+          );
+          return;
+        }
+        const matches = await customerService.search(activeBusiness.business_id, { q: query });
+        if (matches.length === 0) {
+          await whatsappClient.sendText(senderPhone, WHATSAPP_MESSAGES.customerNotFound(query));
+          return;
+        }
+        if (matches.length === 1 && matches[0]) {
+          await promptManualReminderConfirmation({
+            senderPhone,
+            businessId: activeBusiness.business_id,
+            businessName: activeBusiness.business_name,
+            customerId: matches[0].id,
+            customerName: matches[0].name,
+            idempotencyKey,
+            voiceTranscript,
+          });
+          return;
+        }
+
+        const candidates = matches.slice(0, 10).map((m) => ({ id: m.id, name: m.name }));
+        await upsertConversationState(
+          senderPhone,
+          activeBusiness.business_id,
+          {
+            kind: 'select_customer',
+            next_kind: 'reminder',
+            business_id: activeBusiness.business_id,
+            idempotency_key: idempotencyKey,
+            candidates,
+          },
+          new Date(now.getTime() + PENDING_ACTION_TTL_MS),
+        );
+        await whatsappClient.sendList(senderPhone, {
+          body: WHATSAPP_MESSAGES.selectCustomerForAction({
+            actionLabel: 'payment reminder',
+            query,
+          }),
+          buttonText: 'Customer Chunein',
+          sectionTitle: 'Matching Customers',
+          rows: candidates.map((c) => ({ id: `cust:${c.id}`, title: c.name })),
+        });
         return;
       }
 
@@ -923,6 +1097,18 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
         return;
       }
 
+      if (reminderService && isCustomerOptOutMessage(extracted)) {
+        const optOut = await reminderService.handleCustomerOptOutByPhone(senderPhone);
+        if (optOut.matchedCount > 0) {
+          await whatsappClient.sendText(
+            senderPhone,
+            WHATSAPP_MESSAGES.customerOptedOut(optOut.businessNames),
+          );
+          await markMessageStatus(msg.id, 'done');
+          return;
+        }
+      }
+
       const memberRes = await pool.query<MemberBusinessRow>(
         `SELECT
            u.id AS user_id,
@@ -1153,6 +1339,21 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
             }),
             null,
           );
+          await markMessageStatus(msg.id, 'done', { businessId: resolvedBusinessId });
+          return;
+        }
+
+        if (pendingAction.next_kind === 'reminder') {
+          await upsertConversationState(senderPhone, activeBusiness.business_id, null, null);
+          await promptManualReminderConfirmation({
+            senderPhone,
+            businessId: activeBusiness.business_id,
+            businessName: activeBusiness.business_name,
+            customerId: candidate.id,
+            customerName: candidate.name,
+            idempotencyKey: pendingAction.idempotency_key,
+            voiceTranscript: null,
+          });
           await markMessageStatus(msg.id, 'done', { businessId: resolvedBusinessId });
           return;
         }

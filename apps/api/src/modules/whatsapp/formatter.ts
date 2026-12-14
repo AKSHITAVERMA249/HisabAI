@@ -205,6 +205,44 @@ export const WHATSAPP_MESSAGES = {
     return 'Customer ko reminder bhejne ka feature agle update mein aayega. Abhi aap balance check ya udhaar/jama likh sakte hain.';
   },
 
+  confirmSendReminder(params: {
+    customerName: string;
+    balance: string;
+    businessName: string;
+  }): string {
+    return `*${params.businessName}*: ${params.customerName} ko ${formatInrAmount(params.balance)} baaki ka payment reminder bhejun?`;
+  },
+
+  reminderSent(params: {
+    customerName: string;
+    amount: string;
+    paymentUrl: string | null;
+  }): string {
+    const linkPart = params.paymentUrl ? ` Payment link: ${params.paymentUrl}` : '';
+    return `Done! ${params.customerName} ko ${formatInrAmount(params.amount)} ka payment reminder bhej diya gaya hai.${linkPart}`;
+  },
+
+  reminderIneligible(params: { customerName: string; reason: string; balance: string }): string {
+    switch (params.reason) {
+      case 'missing_phone':
+        return `${params.customerName} ka phone number save nahi hai, isliye WhatsApp reminder nahi bhej sakte.`;
+      case 'customer_opted_out':
+        return `${params.customerName} ne WhatsApp reminders band (opt-out) kiye hue hain.`;
+      case 'zero_or_negative_balance':
+      case 'balance_cleared':
+        return `${params.customerName} ka koi baaki (udhaar) nahi hai (Balance: ${formatInrAmount(params.balance)}).`;
+      case 'duplicate_within_window':
+        return `${params.customerName} ko abhi haal hi mein reminder bheja ja chuka hai.`;
+      default:
+        return `${params.customerName} ko abhi reminder nahi bheja ja sakta (${params.reason}).`;
+    }
+  },
+
+  customerOptedOut(businessNames: string[]): string {
+    const scope = businessNames.length > 0 ? ` (${businessNames.join(', ')})` : '';
+    return `Aapka WhatsApp reminder opt-out save kar liya gaya hai${scope}. Ab aapko payment reminders nahi aayenge.`;
+  },
+
   lowConfidenceClarification(): string {
     return 'Aapka message thoda saaf nahi tha. Kripya dubara likhein (jaise: "Ramesh ko 500 udhaar likho" ya "Ramesh ne 300 diye").';
   },

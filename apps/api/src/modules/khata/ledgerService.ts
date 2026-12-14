@@ -1,3 +1,4 @@
+import type { PoolClient } from 'pg';
 import {
   formatPaiseToDecimal,
   parseDecimalToPaise,
@@ -160,12 +161,17 @@ export function createLedgerService(deps: LedgerServiceDeps) {
       description?: string;
       idempotencyKey: string;
       auditAction?: string;
+      paymentId?: string | null;
+      client?: PoolClient;
     },
   ): Promise<TransactionWriteResult> {
-    const client = await pool.connect();
+    const ownClient = !params.client;
+    const client = params.client ?? (await pool.connect());
 
     try {
-      await client.query('BEGIN');
+      if (ownClient) {
+        await client.query('BEGIN');
+      }
 
       const existingRes = await client.query<TransactionRecord>(
         `SELECT
@@ -192,7 +198,9 @@ export function createLedgerService(deps: LedgerServiceDeps) {
           ctx.businessId,
           existingRes.rows[0],
         );
-        await client.query('COMMIT');
+        if (ownClient) {
+          await client.query('COMMIT');
+        }
         return existingResult;
       }
 
@@ -274,7 +282,9 @@ export function createLedgerService(deps: LedgerServiceDeps) {
           throw new Error('Idempotent transaction lookup failed after conflict');
         }
         const existingResult = await loadExistingTransactionResult(client, ctx.businessId, raced);
-        await client.query('COMMIT');
+        if (ownClient) {
+          await client.query('COMMIT');
+        }
         return existingResult;
       }
 
@@ -285,10 +295,11 @@ export function createLedgerService(deps: LedgerServiceDeps) {
              business_id,
              customer_id,
              transaction_id,
+             payment_id,
              entry_type,
              amount
            )
-           VALUES ($1, $2, $3, $4, $5)
+           VALUES ($1, $2, $3, $4, $5, $6)
            RETURNING
              id,
              business_id,
@@ -302,11 +313,24 @@ export function createLedgerService(deps: LedgerServiceDeps) {
             ctx.businessId,
             params.customerId,
             insertedTx.id,
+            params.paymentId ?? null,
             params.transactionType,
             formatPaiseToDecimal(params.ledgerDeltaPaise),
           ],
         );
         ledgerEntry = ledgerInsert.rows[0] ?? null;
+      }
+
+      if (params.transactionType === 'PAYMENT' && params.customerId !== null) {
+        await client.query(
+          `UPDATE public.reminders
+           SET status = 'cancelled',
+               cancelled_reason = 'payment_received'
+           WHERE business_id = $1
+             AND customer_id = $2
+             AND status IN ('pending', 'approved')`,
+          [ctx.businessId, params.customerId],
+        );
       }
 
       if (params.auditAction) {
@@ -330,7 +354,9 @@ export function createLedgerService(deps: LedgerServiceDeps) {
         ? await computeCustomerBalance(client, ctx.businessId, params.customerId)
         : null;
 
-      await client.query('COMMIT');
+      if (ownClient) {
+        await client.query('COMMIT');
+      }
 
       return {
         transaction: insertedTx,
@@ -339,14 +365,18 @@ export function createLedgerService(deps: LedgerServiceDeps) {
         deduplicated: false,
       };
     } catch (error) {
-      try {
-        await client.query('ROLLBACK');
-      } catch {
-        // ignore rollback error
+      if (ownClient) {
+        try {
+          await client.query('ROLLBACK');
+        } catch {
+          // ignore rollback error
+        }
       }
       throw error;
     } finally {
-      client.release();
+      if (ownClient) {
+        client.release();
+      }
     }
   }
 
@@ -378,6 +408,8 @@ export function createLedgerService(deps: LedgerServiceDeps) {
         amount: string | number;
         description?: string;
         idempotencyKey: string;
+        paymentId?: string | null;
+        client?: PoolClient;
       },
     ): Promise<TransactionWriteResult> {
       const paise = parseAndValidatePaise(input.amount, { allowNegative: false });
@@ -388,6 +420,8 @@ export function createLedgerService(deps: LedgerServiceDeps) {
         ledgerDeltaPaise: -paise, // PAYMENT reduces outstanding balance (-amount)
         description: input.description,
         idempotencyKey: input.idempotencyKey,
+        paymentId: input.paymentId,
+        client: input.client,
       });
     },
 
