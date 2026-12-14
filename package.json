@@ -13,6 +13,7 @@
     "format:check": "prettier --check .",
     "typecheck": "pnpm --filter @hisabai/shared build && pnpm --filter @hisabai/api typecheck && pnpm --filter @hisabai/web typecheck",
     "test": "pnpm --filter @hisabai/shared build && pnpm --filter @hisabai/api test && pnpm --filter @hisabai/web test",
+    "onboard:simulate": "pnpm --filter @hisabai/shared build && pnpm --filter @hisabai/api exec tsx ../../scripts/onboard-simulate.ts",
     "db:start": "supabase start",
     "db:stop": "supabase stop",
     "db:status": "supabase status",

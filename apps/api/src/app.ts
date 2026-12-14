@@ -16,10 +16,12 @@ import { requestIdMiddleware } from './middleware/requestId.js';
 import { createRequestLoggerMiddleware } from './middleware/requestLogger.js';
 import { createRequireAuth } from './middleware/requireAuth.js';
 import { createResolveBusiness } from './middleware/resolveBusiness.js';
+import { createAuthRouter } from './routes/auth.js';
 import { createBusinessesRouter } from './routes/businesses.js';
 import { createHealthRouter } from './routes/health.js';
 import { createMeRouter } from './routes/me.js';
 import type { DbPoolLike } from './services/auditLog.js';
+import { createMagicLinkService, type ExchangeUserForSessionFn } from './services/magicLink.js';
 
 export interface CreateAppDeps {
   env: ApiEnv;
@@ -27,6 +29,7 @@ export interface CreateAppDeps {
   checkDb?: () => Promise<DbStatus>;
   pool?: DbPoolLike;
   verifyAuthToken?: VerifyAuthTokenFn;
+  exchangeUserForSession?: ExchangeUserForSessionFn;
   registerExtraRoutes?: (app: Express) => void;
 }
 
@@ -95,11 +98,19 @@ export function createApp(deps: CreateAppDeps): Express {
   // 7. Routes
   app.use(createHealthRouter({ appVersion: env.APP_VERSION, checkDb }));
   if (deps.pool) {
-    const verifyAuthToken =
-      deps.verifyAuthToken ?? createSupabaseTokenVerifier(createSupabaseAdminClient(env));
+    const supabaseAdmin = createSupabaseAdminClient(env);
+    const verifyAuthToken = deps.verifyAuthToken ?? createSupabaseTokenVerifier(supabaseAdmin);
     const requireAuth = createRequireAuth(verifyAuthToken);
     const resolveBusiness = createResolveBusiness(deps.pool);
+    const magicLinkService = createMagicLinkService({
+      env,
+      pool: deps.pool,
+      supabaseAdmin,
+      logger,
+      exchangeUserForSession: deps.exchangeUserForSession,
+    });
 
+    app.use(createAuthRouter({ env, consumeMagicLink: magicLinkService.consumeMagicLink }));
     app.use(createMeRouter({ pool: deps.pool, requireAuth }));
     app.use(createBusinessesRouter({ pool: deps.pool, requireAuth, resolveBusiness }));
   }

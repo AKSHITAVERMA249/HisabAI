@@ -1,11 +1,16 @@
-import { render, screen } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppRoutes } from '../App';
+import * as supabaseLib from '../lib/supabase';
 import { LoginPage } from '../pages/LoginPage';
 
 describe('LoginPage', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('renders HisabAI branding, tagline, and magic-link-only form without any password field', () => {
     const { container } = render(
       <MemoryRouter initialEntries={['/login']}>
@@ -73,5 +78,46 @@ describe('LoginPage', () => {
     await user.click(screen.getByRole('link', { name: /preview dashboard/i }));
 
     expect(screen.getByRole('heading', { name: /dashboard — coming soon/i })).toBeInTheDocument();
+  });
+
+  it('stores session from magic-link hash fragment and redirects to /dashboard', async () => {
+    const setSession = vi.fn(async () => ({ data: { session: null, user: null }, error: null }));
+    const getSession = vi.fn(async () => ({ data: { session: null }, error: null }));
+    const signOut = vi.fn(async () => ({ error: null }));
+
+    vi.spyOn(supabaseLib, 'getWebSupabaseClient').mockReturnValue({
+      auth: { setSession, getSession, signOut },
+    } as unknown as ReturnType<typeof supabaseLib.getWebSupabaseClient>);
+
+    render(
+      <MemoryRouter
+        initialEntries={['/login#access_token=at_123&refresh_token=rt_456&type=magiclink']}
+      >
+        <AppRoutes />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(setSession).toHaveBeenCalledWith({
+        access_token: 'at_123',
+        refresh_token: 'rt_456',
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: /dashboard — coming soon/i })).toBeInTheDocument();
+    });
+  });
+
+  it('renders generic error message when magic-link redirect contains ?error=magic_link_invalid', () => {
+    render(
+      <MemoryRouter initialEntries={['/login?error=magic_link_invalid']}>
+        <AppRoutes />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      /yeh login link invalid ya expire ho chuka hai/i,
+    );
   });
 });

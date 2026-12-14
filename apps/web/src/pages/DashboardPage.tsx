@@ -1,4 +1,6 @@
-import { Link } from 'react-router-dom';
+import { useEffect, useState } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
+import { getWebSupabaseClient } from '../lib/supabase';
 
 const PLACEHOLDER_CARDS = [
   {
@@ -19,6 +21,45 @@ const PLACEHOLDER_CARDS = [
 ] as const;
 
 export function DashboardPage() {
+  const navigate = useNavigate();
+  const [signedInIdentifier, setSignedInIdentifier] = useState<string | null>(null);
+
+  useEffect(() => {
+    const supabase = getWebSupabaseClient();
+    if (!supabase) {
+      return;
+    }
+
+    let active = true;
+    void supabase.auth
+      .getSession()
+      .then(({ data }) => {
+        if (!active) {
+          return;
+        }
+        const user = data.session?.user;
+        if (user) {
+          setSignedInIdentifier(user.phone || user.email || user.id);
+        }
+      })
+      .catch(() => {
+        // Keep placeholder dashboard usable even if local auth isn't configured in tests
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  async function handleSignOut() {
+    const supabase = getWebSupabaseClient();
+    if (supabase) {
+      await supabase.auth.signOut();
+    }
+    setSignedInIdentifier(null);
+    void navigate('/login', { replace: true });
+  }
+
   return (
     <div className="min-h-screen bg-slate-50">
       <header className="border-b border-slate-200 bg-white">
@@ -27,12 +68,29 @@ export function DashboardPage() {
             <span className="text-lg font-bold tracking-tight text-slate-900">HisabAI</span>
             <p className="text-xs font-medium text-emerald-700">Aapka Hisaab, Ab AI Ke Saath.</p>
           </div>
-          <Link
-            to="/login"
-            className="rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-sm font-medium text-slate-700 transition hover:bg-slate-100"
-          >
-            Back to Login
-          </Link>
+          <div className="flex items-center gap-3">
+            {signedInIdentifier && (
+              <span className="rounded-full bg-emerald-50 px-3 py-1 text-xs font-medium text-emerald-700">
+                Signed in
+              </span>
+            )}
+            {signedInIdentifier ? (
+              <button
+                type="button"
+                onClick={() => void handleSignOut()}
+                className="cursor-pointer rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-sm font-medium text-slate-700 transition hover:bg-slate-100"
+              >
+                Sign out
+              </button>
+            ) : (
+              <Link
+                to="/login"
+                className="rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-sm font-medium text-slate-700 transition hover:bg-slate-100"
+              >
+                Back to Login
+              </Link>
+            )}
+          </div>
         </div>
       </header>
 
@@ -45,8 +103,8 @@ export function DashboardPage() {
             Dashboard — Coming Soon
           </h1>
           <p className="mt-2 max-w-2xl text-sm text-slate-600">
-            This is the SPEC 01 placeholder dashboard for HisabAI. Ledger tables, WhatsApp sync, and
-            AI workflows will be connected in upcoming milestones.
+            This is the placeholder dashboard for HisabAI. Ledger tables, WhatsApp sync, and AI
+            workflows will be connected in upcoming milestones.
           </p>
 
           <div className="mt-8 grid gap-4 sm:grid-cols-3">

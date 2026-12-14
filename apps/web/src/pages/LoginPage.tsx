@@ -1,11 +1,80 @@
-import { type FormEvent, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { type FormEvent, useEffect, useState } from 'react';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { MagicLinkLoginSchema } from '@hisabai/shared';
+import { getWebSupabaseClient } from '../lib/supabase';
+
+const GENERIC_MAGIC_LINK_ERROR =
+  'Yeh login link invalid ya expire ho chuka hai. Kripya WhatsApp se naya link mangwayein.';
 
 export function LoginPage() {
+  const location = useLocation();
+  const navigate = useNavigate();
+
   const [email, setEmail] = useState('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [submittedEmail, setSubmittedEmail] = useState<string | null>(null);
+  const [processingLink, setProcessingLink] = useState(false);
+
+  useEffect(() => {
+    const searchParams = new URLSearchParams(location.search);
+    if (searchParams.get('error')) {
+      setErrorMessage(GENERIC_MAGIC_LINK_ERROR);
+      return;
+    }
+
+    const rawHash = location.hash.startsWith('#') ? location.hash.slice(1) : location.hash;
+    if (!rawHash) {
+      return;
+    }
+
+    const hashParams = new URLSearchParams(rawHash);
+    const accessToken = hashParams.get('access_token');
+    const refreshToken = hashParams.get('refresh_token');
+
+    if (!accessToken || !refreshToken) {
+      return;
+    }
+
+    const supabase = getWebSupabaseClient();
+    if (!supabase) {
+      setErrorMessage(GENERIC_MAGIC_LINK_ERROR);
+      return;
+    }
+
+    let cancelled = false;
+    setProcessingLink(true);
+    setErrorMessage(null);
+
+    void supabase.auth
+      .setSession({
+        access_token: accessToken,
+        refresh_token: refreshToken,
+      })
+      .then(({ error }) => {
+        if (cancelled) {
+          return;
+        }
+        if (error) {
+          setProcessingLink(false);
+          setErrorMessage(GENERIC_MAGIC_LINK_ERROR);
+          return;
+        }
+        if (typeof window !== 'undefined' && window.history?.replaceState) {
+          window.history.replaceState(null, '', '/login');
+        }
+        void navigate('/dashboard', { replace: true });
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setProcessingLink(false);
+          setErrorMessage(GENERIC_MAGIC_LINK_ERROR);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [location.hash, location.search, navigate]);
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -38,8 +107,18 @@ export function LoginPage() {
             Sign in with Magic Link
           </h2>
           <p className="mt-1 text-sm text-slate-600">
-            Enter your email address to receive a one-click sign-in link.
+            Enter your email address to receive a one-click sign-in link, or open the link sent on
+            WhatsApp.
           </p>
+
+          {processingLink && (
+            <p
+              role="status"
+              className="mt-4 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800"
+            >
+              Signing you in to HisabAI...
+            </p>
+          )}
 
           <form noValidate onSubmit={handleSubmit} className="mt-6 space-y-4">
             <div>
@@ -78,14 +157,15 @@ export function LoginPage() {
                 <p className="font-medium">Magic link placeholder ready</p>
                 <p className="mt-0.5 text-emerald-700">
                   A sign-in link for <span className="font-semibold">{submittedEmail}</span> will be
-                  sent once authentication is wired in a future spec.
+                  sent once email magic links are enabled.
                 </p>
               </div>
             )}
 
             <button
               type="submit"
-              className="w-full cursor-pointer rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-emerald-700 focus:ring-2 focus:ring-emerald-600/40 focus:outline-none"
+              disabled={processingLink}
+              className="w-full cursor-pointer rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-emerald-700 focus:ring-2 focus:ring-emerald-600/40 focus:outline-none disabled:opacity-60"
             >
               Send Magic Link
             </button>

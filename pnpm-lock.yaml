@@ -282,6 +282,9 @@ importers:
       '@hisabai/shared':
         specifier: workspace:*
         version: link:../../packages/shared
+      '@supabase/supabase-js':
+        specifier: ^2.120.0
+        version: 2.120.0
       react:
         specifier: ^19.1.0
         version: 19.3.1
