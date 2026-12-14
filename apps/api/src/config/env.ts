@@ -68,6 +68,9 @@ const rawApiEnvSchema = z.object({
   GEMINI_API_BASE_URL: z.string().url().default('https://generativelanguage.googleapis.com'),
   AI_CONFIDENCE_THRESHOLD: z.coerce.number().min(0).max(1).default(0.7),
   LARGE_AMOUNT_CONFIRM_THRESHOLD_INR: z.coerce.number().int().positive().default(10_000),
+  PAYMENT_PROVIDER: z.enum(['mock']).default('mock'),
+  PAYMENT_WEBHOOK_SECRET: z.string().min(1).default('hisabai-dev-payment-webhook-secret'),
+  INTERNAL_REMINDERS_TOKEN: z.string().min(1).default('hisabai-dev-internal-reminders-token'),
   DATABASE_URL: z.string().url(),
   SUPABASE_URL: z.string().url(),
   SUPABASE_ANON_KEY: z.string().min(1),
@@ -99,6 +102,9 @@ export interface ApiEnv {
   GEMINI_API_BASE_URL: string;
   AI_CONFIDENCE_THRESHOLD: number;
   LARGE_AMOUNT_CONFIRM_THRESHOLD_INR: number;
+  PAYMENT_PROVIDER: 'mock';
+  PAYMENT_WEBHOOK_SECRET: string;
+  INTERNAL_REMINDERS_TOKEN: string;
   DATABASE_URL: string;
   SUPABASE_URL: string;
   SUPABASE_ANON_KEY: string;
@@ -132,6 +138,9 @@ export function parseEnv(raw: Record<string, string | undefined>): ApiEnv {
     GEMINI_API_BASE_URL: parsed.GEMINI_API_BASE_URL.replace(/\/+$/, ''),
     AI_CONFIDENCE_THRESHOLD: parsed.AI_CONFIDENCE_THRESHOLD,
     LARGE_AMOUNT_CONFIRM_THRESHOLD_INR: parsed.LARGE_AMOUNT_CONFIRM_THRESHOLD_INR,
+    PAYMENT_PROVIDER: parsed.PAYMENT_PROVIDER,
+    PAYMENT_WEBHOOK_SECRET: parsed.PAYMENT_WEBHOOK_SECRET,
+    INTERNAL_REMINDERS_TOKEN: parsed.INTERNAL_REMINDERS_TOKEN,
     DATABASE_URL: parsed.DATABASE_URL,
     SUPABASE_URL: parsed.SUPABASE_URL,
     SUPABASE_ANON_KEY: parsed.SUPABASE_ANON_KEY,

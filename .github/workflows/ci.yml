@@ -54,6 +54,9 @@ jobs:
             echo "WHATSAPP_ACCESS_TOKEN=hisabai-ci-access-token"
             echo "WHATSAPP_PHONE_NUMBER_ID=123456789012345"
             echo "GEMINI_API_KEY=hisabai-ci-gemini-key"
+            echo "PAYMENT_PROVIDER=mock"
+            echo "PAYMENT_WEBHOOK_SECRET=hisabai-ci-payment-webhook-secret"
+            echo "INTERNAL_REMINDERS_TOKEN=hisabai-ci-internal-reminders-token"
           } >> "$GITHUB_ENV"
 
       - name: Lint
