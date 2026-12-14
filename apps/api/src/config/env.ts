@@ -52,6 +52,10 @@ const rawApiEnvSchema = z.object({
   CORS_ALLOWED_ORIGINS: corsAllowedOriginsSchema,
   RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(60_000),
   RATE_LIMIT_MAX_REQUESTS: z.coerce.number().int().positive().default(100),
+  API_PUBLIC_URL: z.string().url().default('http://localhost:3001'),
+  WEB_APP_URL: z.string().url().default('http://localhost:5173'),
+  MAGIC_LINK_RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(900_000),
+  MAGIC_LINK_RATE_LIMIT_MAX_REQUESTS: z.coerce.number().int().positive().default(10),
   DATABASE_URL: z.string().url(),
   SUPABASE_URL: z.string().url(),
   SUPABASE_ANON_KEY: z.string().min(1),
@@ -67,6 +71,10 @@ export interface ApiEnv {
   corsAllowedOrigins: string[];
   RATE_LIMIT_WINDOW_MS: number;
   RATE_LIMIT_MAX_REQUESTS: number;
+  API_PUBLIC_URL: string;
+  WEB_APP_URL: string;
+  MAGIC_LINK_RATE_LIMIT_WINDOW_MS: number;
+  MAGIC_LINK_RATE_LIMIT_MAX_REQUESTS: number;
   DATABASE_URL: string;
   SUPABASE_URL: string;
   SUPABASE_ANON_KEY: string;
@@ -84,6 +92,10 @@ export function parseEnv(raw: Record<string, string | undefined>): ApiEnv {
     corsAllowedOrigins: parsed.CORS_ALLOWED_ORIGINS,
     RATE_LIMIT_WINDOW_MS: parsed.RATE_LIMIT_WINDOW_MS,
     RATE_LIMIT_MAX_REQUESTS: parsed.RATE_LIMIT_MAX_REQUESTS,
+    API_PUBLIC_URL: parsed.API_PUBLIC_URL.replace(/\/+$/, ''),
+    WEB_APP_URL: parsed.WEB_APP_URL.replace(/\/+$/, ''),
+    MAGIC_LINK_RATE_LIMIT_WINDOW_MS: parsed.MAGIC_LINK_RATE_LIMIT_WINDOW_MS,
+    MAGIC_LINK_RATE_LIMIT_MAX_REQUESTS: parsed.MAGIC_LINK_RATE_LIMIT_MAX_REQUESTS,
     DATABASE_URL: parsed.DATABASE_URL,
     SUPABASE_URL: parsed.SUPABASE_URL,
     SUPABASE_ANON_KEY: parsed.SUPABASE_ANON_KEY,

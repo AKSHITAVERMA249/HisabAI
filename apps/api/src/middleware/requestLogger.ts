@@ -10,6 +10,10 @@ declare global {
   }
 }
 
+export function sanitizeLoggedPath(originalUrl: string): string {
+  return originalUrl.replace(/(\/api\/auth\/magic-link\/)[^/?#]+/gi, '$1[REDACTED]');
+}
+
 export function createRequestLoggerMiddleware(logger: Logger): RequestHandler {
   return (req, res, next) => {
     const start = performance.now();
@@ -21,7 +25,7 @@ export function createRequestLoggerMiddleware(logger: Logger): RequestHandler {
         {
           requestId: req.id,
           method: req.method,
-          path: req.originalUrl,
+          path: sanitizeLoggedPath(req.originalUrl),
           statusCode: res.statusCode,
           durationMs,
         },
