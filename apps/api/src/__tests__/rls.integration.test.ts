@@ -488,4 +488,174 @@ describe('PostgreSQL RLS & append-only audit_logs integration', () => {
       client.release();
     }
   });
+
+  it('enforces tenant isolation and write protection on reminder and payment tables', async () => {
+    const custAId = crypto.randomUUID();
+    const custBId = crypto.randomUUID();
+    const acctAId = crypto.randomUUID();
+    const acctBId = crypto.randomUUID();
+    const reqAId = crypto.randomUUID();
+    const reqBId = crypto.randomUUID();
+    const payAId = crypto.randomUUID();
+    const payBId = crypto.randomUUID();
+    const remAId = crypto.randomUUID();
+    const remBId = crypto.randomUUID();
+
+    await pool.query(
+      `INSERT INTO public.customers (id, business_id, name, name_normalized, phone)
+       VALUES
+         ($1, $2, 'Cust A', 'cust a', '+919800001001'),
+         ($3, $4, 'Cust B', 'cust b', '+919800001002')`,
+      [custAId, businessAId, custBId, businessBId],
+    );
+
+    await pool.query(
+      `INSERT INTO public.business_reminder_settings (business_id, auto_reminders_enabled)
+       VALUES ($1, true), ($2, false)`,
+      [businessAId, businessBId],
+    );
+
+    await pool.query(
+      `INSERT INTO public.customer_reminder_preferences (business_id, customer_id, whatsapp_opt_in)
+       VALUES ($1, $2, true), ($3, $4, false)`,
+      [businessAId, custAId, businessBId, custBId],
+    );
+
+    await pool.query(
+      `INSERT INTO public.merchant_payment_accounts (id, business_id, provider, provider_account_id, kyc_status)
+       VALUES
+         ($1, $2, 'mock', $3, 'verified'),
+         ($4, $5, 'mock', $6, 'verified')`,
+      [
+        acctAId,
+        businessAId,
+        `acc_rls_a_${runSuffix}`,
+        acctBId,
+        businessBId,
+        `acc_rls_b_${runSuffix}`,
+      ],
+    );
+
+    await pool.query(
+      `INSERT INTO public.payment_requests (
+         id, business_id, customer_id, merchant_account_id, provider,
+         provider_link_id, payment_url, amount_requested, status, idempotency_key
+       )
+       VALUES
+         ($1, $2, $3, $4, 'mock', $5, 'https://mock.pay/a', 500.00, 'PENDING', $6),
+         ($7, $8, $9, $10, 'mock', $11, 'https://mock.pay/b', 600.00, 'PENDING', $12)`,
+      [
+        reqAId,
+        businessAId,
+        custAId,
+        acctAId,
+        `link_rls_a_${runSuffix}`,
+        `idem_a_${runSuffix}`,
+        reqBId,
+        businessBId,
+        custBId,
+        acctBId,
+        `link_rls_b_${runSuffix}`,
+        `idem_b_${runSuffix}`,
+      ],
+    );
+
+    await pool.query(
+      `INSERT INTO public.payments (
+         id, business_id, customer_id, payment_request_id, provider, provider_payment_id, amount, status
+       )
+       VALUES
+         ($1, $2, $3, $4, 'mock', $5, 250.00, 'captured'),
+         ($6, $7, $8, $9, 'mock', $10, 300.00, 'captured')`,
+      [
+        payAId,
+        businessAId,
+        custAId,
+        reqAId,
+        `pay_rls_a_${runSuffix}`,
+        payBId,
+        businessBId,
+        custBId,
+        reqBId,
+        `pay_rls_b_${runSuffix}`,
+      ],
+    );
+
+    await pool.query(
+      `INSERT INTO public.reminders (id, business_id, customer_id, reminder_type, scheduled_at, status)
+       VALUES
+         ($1, $2, $3, 'manual', now(), 'sent'),
+         ($4, $5, $6, 'manual', now(), 'pending')`,
+      [remAId, businessAId, custAId, remBId, businessBId, custBId],
+    );
+
+    await pool.query(
+      `INSERT INTO public.reminder_logs (business_id, reminder_id, customer_id, status)
+       VALUES ($1, $2, $3, 'sent'), ($4, $5, $6, 'sent')`,
+      [businessAId, remAId, custAId, businessBId, remBId, custBId],
+    );
+
+    await pool.query(
+      `INSERT INTO public.provider_webhook_events (
+         provider, provider_event_id, event_type, signature_valid, processing_status, business_id
+       )
+       VALUES ('mock', $1, 'payment.captured', true, 'processed', $2)`,
+      [`evt_rls_${runSuffix}`, businessAId],
+    );
+
+    // User A sees only Business A rows across all 7 member-readable tables
+    const settingsRes = await userA.client.from('business_reminder_settings').select('business_id');
+    expect(settingsRes.error).toBeNull();
+    expect(settingsRes.data).toEqual([{ business_id: businessAId }]);
+
+    const prefsRes = await userA.client.from('customer_reminder_preferences').select('business_id');
+    expect(prefsRes.error).toBeNull();
+    expect(prefsRes.data).toEqual([{ business_id: businessAId }]);
+
+    const acctRes = await userA.client.from('merchant_payment_accounts').select('business_id');
+    expect(acctRes.error).toBeNull();
+    expect(acctRes.data).toEqual([{ business_id: businessAId }]);
+
+    const reqRes = await userA.client.from('payment_requests').select('business_id');
+    expect(reqRes.error).toBeNull();
+    expect(reqRes.data).toEqual([{ business_id: businessAId }]);
+
+    const payRes = await userA.client.from('payments').select('business_id');
+    expect(payRes.error).toBeNull();
+    expect(payRes.data).toEqual([{ business_id: businessAId }]);
+
+    const remRes = await userA.client.from('reminders').select('business_id');
+    expect(remRes.error).toBeNull();
+    expect(remRes.data).toEqual([{ business_id: businessAId }]);
+
+    const remLogRes = await userA.client.from('reminder_logs').select('business_id');
+    expect(remLogRes.error).toBeNull();
+    expect(remLogRes.data).toEqual([{ business_id: businessAId }]);
+
+    // provider_webhook_events is service_role-only
+    const webhookAuthRes = await userA.client.from('provider_webhook_events').select('*');
+    expect(webhookAuthRes.data).toBeNull();
+    expect(webhookAuthRes.error).not.toBeNull();
+
+    // Anonymous access denied across new tables
+    const anonRemRes = await anonClient.from('reminders').select('*');
+    expect(anonRemRes.data).toBeNull();
+    expect(anonRemRes.error).not.toBeNull();
+
+    const anonPayRes = await anonClient.from('payments').select('*');
+    expect(anonPayRes.data).toBeNull();
+    expect(anonPayRes.error).not.toBeNull();
+
+    // Direct writes blocked for authenticated users
+    const directPaymentInsert = await userA.client.from('payments').insert({
+      business_id: businessAId,
+      customer_id: custAId,
+      payment_request_id: reqAId,
+      provider: 'mock',
+      provider_payment_id: `forged_${runSuffix}`,
+      amount: 100,
+      status: 'captured',
+    });
+    expect(directPaymentInsert.error).not.toBeNull();
+  });
 });
