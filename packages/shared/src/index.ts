@@ -1,6 +1,7 @@
 export * from './admin.js';
 export * from './ai.js';
 export * from './auth.js';
+export * from './dairy.js';
 export * from './errors.js';
 export * from './health.js';
 export * from './khata.js';

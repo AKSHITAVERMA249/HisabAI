@@ -8,6 +8,10 @@ const OptionalAmountSchema = z
   .union([z.number().finite().positive(), z.string().trim().min(1)])
   .nullable()
   .optional();
+const OptionalNonNegativeSchema = z
+  .union([z.number().finite().min(0), z.string().trim().min(1)])
+  .nullable()
+  .optional();
 
 export const AddCustomerIntentSchema = z.object({
   intent: z.literal('add_customer'),
@@ -97,6 +101,42 @@ export const SwitchBusinessIntentSchema = z.object({
   clarification_question: ClarificationQuestionSchema,
 });
 
+export const MilkRecordDraftItemSchema = z.object({
+  customer_name: NullableStringSchema,
+  quantity_litres: OptionalAmountSchema,
+  session: z.enum(['morning', 'evening']).nullable().optional(),
+  fat: OptionalNonNegativeSchema,
+  snf: OptionalNonNegativeSchema,
+  record_date: NullableStringSchema,
+});
+
+export const AddMilkRecordIntentSchema = z.object({
+  intent: z.literal('add_milk_record'),
+  customer_name: NullableStringSchema,
+  quantity_litres: OptionalAmountSchema,
+  session: z.enum(['morning', 'evening']).nullable().optional(),
+  fat: OptionalNonNegativeSchema,
+  snf: OptionalNonNegativeSchema,
+  record_date: NullableStringSchema,
+  entries: z.array(MilkRecordDraftItemSchema).optional(),
+  confidence: ConfidenceSchema,
+  requires_confirmation: z.boolean().default(true),
+  missing_fields: MissingFieldsSchema,
+  clarification_question: ClarificationQuestionSchema,
+});
+
+export const GetMilkSummaryIntentSchema = z.object({
+  intent: z.literal('get_milk_summary'),
+  customer_name: NullableStringSchema,
+  date: NullableStringSchema,
+  date_from: NullableStringSchema,
+  date_to: NullableStringSchema,
+  session: z.enum(['morning', 'evening']).nullable().optional(),
+  confidence: ConfidenceSchema,
+  missing_fields: MissingFieldsSchema,
+  clarification_question: ClarificationQuestionSchema,
+});
+
 export const UnknownIntentSchema = z.object({
   intent: z.literal('unknown'),
   confidence: ConfidenceSchema,
@@ -114,6 +154,8 @@ export const IntentResultSchema = z.discriminatedUnion('intent', [
   GetDailySummaryIntentSchema,
   SendReminderIntentSchema,
   SwitchBusinessIntentSchema,
+  AddMilkRecordIntentSchema,
+  GetMilkSummaryIntentSchema,
   UnknownIntentSchema,
 ]);
 
