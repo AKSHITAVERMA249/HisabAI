@@ -18,6 +18,9 @@ import { createRequireAuth } from './middleware/requireAuth.js';
 import { createResolveBusiness } from './middleware/resolveBusiness.js';
 import { createCustomerService } from './modules/khata/customerService.js';
 import { createLedgerService } from './modules/khata/ledgerService.js';
+import { createOnboardingService } from './modules/onboarding/service.js';
+import { createInboundWhatsAppProcessor } from './modules/whatsapp/inboundProcessor.js';
+import { createWhatsAppClient, type WhatsAppClient } from './modules/whatsapp/whatsappClient.js';
 import { createAuthRouter } from './routes/auth.js';
 import { createBusinessesRouter } from './routes/businesses.js';
 import { createCustomersRouter } from './routes/customers.js';
@@ -25,6 +28,7 @@ import { createHealthRouter } from './routes/health.js';
 import { createLedgerRouter, createReportsRouter } from './routes/ledger.js';
 import { createMeRouter } from './routes/me.js';
 import { createTransactionsRouter } from './routes/transactions.js';
+import { createWebhooksRouter } from './routes/webhooks.js';
 import type { DbPoolLike } from './services/auditLog.js';
 import { createMagicLinkService, type ExchangeUserForSessionFn } from './services/magicLink.js';
 
@@ -35,7 +39,9 @@ export interface CreateAppDeps {
   pool?: DbPoolLike;
   verifyAuthToken?: VerifyAuthTokenFn;
   exchangeUserForSession?: ExchangeUserForSessionFn;
+  whatsappClient?: WhatsAppClient;
   now?: () => Date;
+  onWebhookProcessorReady?: (processor: ReturnType<typeof createInboundWhatsAppProcessor>) => void;
   registerExtraRoutes?: (app: Express) => void;
 }
 
@@ -122,7 +128,26 @@ export function createApp(deps: CreateAppDeps): Express {
       maxTransactionAmountInr: env.MAX_TRANSACTION_AMOUNT_INR,
       now: deps.now,
     });
+    const onboardingService = createOnboardingService({
+      pool: deps.pool,
+      supabaseAdmin,
+      createMagicLink: magicLinkService.createMagicLink,
+      logger,
+      now: deps.now,
+    });
+    const whatsappClient = deps.whatsappClient ?? createWhatsAppClient({ env, logger });
+    const inboundProcessor = createInboundWhatsAppProcessor({
+      pool: deps.pool,
+      whatsappClient,
+      onboardingService,
+      customerService,
+      ledgerService,
+      logger,
+      now: deps.now,
+    });
+    deps.onWebhookProcessorReady?.(inboundProcessor);
 
+    app.use(createWebhooksRouter({ env, inboundProcessor }));
     app.use(createAuthRouter({ env, consumeMagicLink: magicLinkService.consumeMagicLink }));
     app.use(createMeRouter({ pool: deps.pool, requireAuth }));
     app.use(createBusinessesRouter({ pool: deps.pool, requireAuth, resolveBusiness }));
