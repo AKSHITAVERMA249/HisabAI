@@ -1,8 +1,10 @@
 import {
   CreateCustomerBodySchema,
+  parseDecimalToPaise,
   UpdateCustomerBodySchema,
   type BusinessRole,
   type CreateCustomerBody,
+  type CustomerFilter,
   type CustomerWithBalance,
   type UpdateCustomerBody,
 } from '@hisabai/shared';
@@ -149,6 +151,52 @@ export function createCustomerService(pool: DbPoolLike) {
 
       scored.sort((a, b) => a.score - b.score);
       return scored.map((entry) => entry.row);
+    },
+
+    async searchPaginated(
+      businessId: string,
+      options: {
+        q?: string;
+        includeArchived?: boolean;
+        filter?: CustomerFilter;
+        limit?: number;
+        offset?: number;
+      } = {},
+    ): Promise<{
+      customers: CustomerWithBalance[];
+      total: number;
+      limit: number;
+      offset: number;
+    }> {
+      const matched = await this.search(businessId, {
+        q: options.q,
+        includeArchived: options.includeArchived,
+      });
+
+      const filter = options.filter ?? 'all';
+      const filtered =
+        filter === 'all'
+          ? matched
+          : matched.filter((row) => {
+              const paise = parseDecimalToPaise(row.balance, { allowNegative: true }) ?? 0n;
+              if (filter === 'due') {
+                return paise > 0n;
+              }
+              if (filter === 'advance') {
+                return paise < 0n;
+              }
+              return paise === 0n;
+            });
+
+      const total = filtered.length;
+      const offset = options.offset ?? 0;
+      const limit = options.limit ?? (total > 0 ? total : 20);
+      const customers =
+        options.limit !== undefined || offset > 0
+          ? filtered.slice(offset, offset + limit)
+          : filtered;
+
+      return { customers, total, limit, offset };
     },
 
     async getById(businessId: string, customerId: string): Promise<CustomerWithBalance> {

@@ -69,14 +69,16 @@ export function createTransactionsRouter({ ledgerService }: TransactionsRouterDe
 
   router.get('/', memberRoles, async (req, res) => {
     const query = TransactionListQuerySchema.parse(req.query);
-    const transactions = await ledgerService.listTransactions(req.business!.id, {
+    const result = await ledgerService.listTransactionsPaginated(req.business!.id, {
       customerId: query.customer_id,
       type: query.type,
       from: query.from,
       to: query.to,
+      limit: query.limit,
+      offset: query.offset,
     });
 
-    res.status(200).json({ transactions });
+    res.status(200).json(result);
   });
 
   router.post('/:id/reverse', requireRole('owner', 'manager'), async (req, res) => {

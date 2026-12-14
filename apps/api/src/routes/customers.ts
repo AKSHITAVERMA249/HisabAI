@@ -36,12 +36,15 @@ export function createCustomersRouter({ customerService }: CustomersRouterDeps):
 
   router.get('/', memberRoles, async (req, res) => {
     const query = CustomerSearchQuerySchema.parse(req.query);
-    const customers = await customerService.search(req.business!.id, {
+    const result = await customerService.searchPaginated(req.business!.id, {
       q: query.q,
       includeArchived: query.include_archived === 'true',
+      filter: query.filter,
+      limit: query.limit,
+      offset: query.offset,
     });
 
-    res.status(200).json({ customers });
+    res.status(200).json(result);
   });
 
   router.get('/:id', memberRoles, async (req, res) => {

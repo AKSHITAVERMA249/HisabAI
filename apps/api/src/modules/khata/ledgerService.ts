@@ -1,15 +1,29 @@
 import {
   formatPaiseToDecimal,
   parseDecimalToPaise,
+  type CustomerWithBalance,
   type DailySummary,
   type LedgerEntry,
+  type MonthlyDayBreakdown,
+  type MonthlyReport,
+  type OutstandingReport,
   type TransactionRecord,
   type TransactionType,
+  type TrendGranularity,
+  type TrendPoint,
+  type TrendReport,
 } from '@hisabai/shared';
 import { AppError } from '../../middleware/errorHandler.js';
 import { writeAuditLog, type DbPoolLike, type DbQueryable } from '../../services/auditLog.js';
 import type { KhataActorContext } from './customerService.js';
-import { getIstDateString, getIstDayRangeUtc } from './normalize.js';
+import {
+  getIstDateString,
+  getIstDayRangeUtc,
+  getIstMonthRangeUtc,
+  getIstMonthString,
+  getRecentIstDates,
+  getRecentIstMonths,
+} from './normalize.js';
 
 export interface LedgerServiceDeps {
   pool: DbPoolLike;
@@ -668,32 +682,92 @@ export function createLedgerService(deps: LedgerServiceDeps) {
         to?: string;
       } = {},
     ): Promise<TransactionRecord[]> {
+      const result = await this.listTransactionsPaginated(businessId, filters);
+      return result.transactions;
+    },
+
+    async listTransactionsPaginated(
+      businessId: string,
+      filters: {
+        customerId?: string;
+        type?: TransactionType;
+        from?: string;
+        to?: string;
+        limit?: number;
+        offset?: number;
+      } = {},
+    ): Promise<{
+      transactions: TransactionRecord[];
+      total: number;
+      limit: number;
+      offset: number;
+    }> {
       const fromUtc = filters.from ? getIstDayRangeUtc(filters.from).startUtc : null;
       const toUtc = filters.to ? getIstDayRangeUtc(filters.to).endUtc : null;
+      const offset = filters.offset ?? 0;
+      const limit = filters.limit ?? null;
 
-      const res = await pool.query<TransactionRecord>(
-        `SELECT
-           id,
-           business_id,
-           customer_id,
-           transaction_type,
-           amount::numeric(14,2)::text AS amount,
-           description,
-           idempotency_key,
-           created_by,
-           created_at::text AS created_at,
-           reverses_transaction_id
-         FROM public.transactions
-         WHERE business_id = $1
-           AND ($2::uuid IS NULL OR customer_id = $2)
-           AND ($3::public.transaction_type IS NULL OR transaction_type = $3)
-           AND ($4::timestamptz IS NULL OR created_at >= $4)
-           AND ($5::timestamptz IS NULL OR created_at < $5)
-         ORDER BY created_at DESC, id DESC`,
-        [businessId, filters.customerId ?? null, filters.type ?? null, fromUtc, toUtc],
-      );
+      const [countRes, rowsRes] = await Promise.all([
+        pool.query<{ total: string }>(
+          `SELECT COUNT(*)::text AS total
+           FROM public.transactions t
+           WHERE t.business_id = $1
+             AND ($2::uuid IS NULL OR t.customer_id = $2)
+             AND ($3::public.transaction_type IS NULL OR t.transaction_type = $3)
+             AND ($4::timestamptz IS NULL OR t.created_at >= $4)
+             AND ($5::timestamptz IS NULL OR t.created_at < $5)`,
+          [businessId, filters.customerId ?? null, filters.type ?? null, fromUtc, toUtc],
+        ),
+        pool.query<TransactionRecord>(
+          `SELECT
+             t.id,
+             t.business_id,
+             t.customer_id,
+             t.transaction_type,
+             t.amount::numeric(14,2)::text AS amount,
+             t.description,
+             t.idempotency_key,
+             t.created_by,
+             t.created_at::text AS created_at,
+             t.reverses_transaction_id,
+             c.name AS customer_name,
+             EXISTS (
+               SELECT 1
+               FROM public.transactions rev
+               WHERE rev.business_id = t.business_id
+                 AND rev.reverses_transaction_id = t.id
+             ) AS is_reversed
+           FROM public.transactions t
+           LEFT JOIN public.customers c
+             ON c.business_id = t.business_id
+            AND c.id = t.customer_id
+           WHERE t.business_id = $1
+             AND ($2::uuid IS NULL OR t.customer_id = $2)
+             AND ($3::public.transaction_type IS NULL OR t.transaction_type = $3)
+             AND ($4::timestamptz IS NULL OR t.created_at >= $4)
+             AND ($5::timestamptz IS NULL OR t.created_at < $5)
+           ORDER BY t.created_at DESC, t.id DESC
+           LIMIT $6
+           OFFSET $7`,
+          [
+            businessId,
+            filters.customerId ?? null,
+            filters.type ?? null,
+            fromUtc,
+            toUtc,
+            limit,
+            offset,
+          ],
+        ),
+      ]);
 
-      return res.rows;
+      const total = Number(countRes.rows[0]?.total ?? '0');
+      return {
+        transactions: rowsRes.rows,
+        total,
+        limit: limit ?? (total > 0 ? total : 20),
+        offset,
+      };
     },
 
     async getBalance(
@@ -875,6 +949,308 @@ export function createLedgerService(deps: LedgerServiceDeps) {
         total_outstanding: outstandingRes.rows[0]?.total_outstanding ?? '0.00',
         customer_count: Number(countRes.rows[0]?.count ?? '0'),
         today,
+      };
+    },
+
+    async getMonthlySummary(businessId: string, monthStr?: string): Promise<MonthlyReport> {
+      const targetMonth = monthStr ?? getIstMonthString(nowFn());
+      const { startUtc, endUtc, dates } = getIstMonthRangeUtc(targetMonth);
+
+      const [daysRes, adjRes, outstandingRes] = await Promise.all([
+        pool.query<{
+          ist_date: string;
+          total_sales: string;
+          credit_added: string;
+          payments_collected: string;
+          transaction_count: string;
+        }>(
+          `SELECT
+             (t.created_at AT TIME ZONE 'Asia/Kolkata')::date::text AS ist_date,
+             (
+               COALESCE(SUM(CASE WHEN t.transaction_type = 'SALE' THEN t.amount ELSE 0 END), 0)
+               - COALESCE(
+                   SUM(
+                     CASE
+                       WHEN t.transaction_type = 'REVERSAL' AND orig.transaction_type = 'SALE'
+                       THEN t.amount
+                       ELSE 0
+                     END
+                   ),
+                   0
+                 )
+             )::numeric(14,2)::text AS total_sales,
+             COALESCE(
+               SUM(CASE WHEN t.transaction_type = 'CREDIT' THEN t.amount ELSE 0 END),
+               0
+             )::numeric(14,2)::text AS credit_added,
+             COALESCE(
+               SUM(CASE WHEN t.transaction_type = 'PAYMENT' THEN t.amount ELSE 0 END),
+               0
+             )::numeric(14,2)::text AS payments_collected,
+             COUNT(t.id)::text AS transaction_count
+           FROM public.transactions t
+           LEFT JOIN public.transactions orig
+             ON orig.business_id = t.business_id
+            AND orig.id = t.reverses_transaction_id
+           WHERE t.business_id = $1
+             AND t.created_at >= $2
+             AND t.created_at < $3
+           GROUP BY ist_date
+           ORDER BY ist_date ASC`,
+          [businessId, startUtc, endUtc],
+        ),
+        pool.query<{ net_adjustments: string }>(
+          `SELECT COALESCE(SUM(amount), 0)::numeric(14,2)::text AS net_adjustments
+           FROM public.ledger_entries
+           WHERE business_id = $1
+             AND entry_type = 'ADJUSTMENT'
+             AND created_at >= $2
+             AND created_at < $3`,
+          [businessId, startUtc, endUtc],
+        ),
+        pool.query<{ total_outstanding: string }>(
+          `SELECT COALESCE(SUM(amount), 0)::numeric(14,2)::text AS total_outstanding
+           FROM public.ledger_entries
+           WHERE business_id = $1`,
+          [businessId],
+        ),
+      ]);
+
+      const byDate = new Map(daysRes.rows.map((row) => [row.ist_date, row]));
+      let salesPaise = 0n;
+      let creditPaise = 0n;
+      let paymentsPaise = 0n;
+      let txCount = 0;
+
+      const days: MonthlyDayBreakdown[] = dates.map((date) => {
+        const found = byDate.get(date);
+        if (!found) {
+          return {
+            date,
+            total_sales: '0.00',
+            credit_added: '0.00',
+            payments_collected: '0.00',
+            transaction_count: 0,
+          };
+        }
+        salesPaise += parseDecimalToPaise(found.total_sales, { allowNegative: true }) ?? 0n;
+        creditPaise += parseDecimalToPaise(found.credit_added) ?? 0n;
+        paymentsPaise += parseDecimalToPaise(found.payments_collected) ?? 0n;
+        const count = Number(found.transaction_count);
+        txCount += count;
+        return {
+          date,
+          total_sales: found.total_sales,
+          credit_added: found.credit_added,
+          payments_collected: found.payments_collected,
+          transaction_count: count,
+        };
+      });
+
+      return {
+        month: targetMonth,
+        timezone: 'Asia/Kolkata',
+        total_sales: formatPaiseToDecimal(salesPaise),
+        credit_added: formatPaiseToDecimal(creditPaise),
+        payments_collected: formatPaiseToDecimal(paymentsPaise),
+        net_adjustments: adjRes.rows[0]?.net_adjustments ?? '0.00',
+        total_outstanding: outstandingRes.rows[0]?.total_outstanding ?? '0.00',
+        transaction_count: txCount,
+        days,
+      };
+    },
+
+    async getTrend(businessId: string, granularity: TrendGranularity): Promise<TrendReport> {
+      const monthNames = [
+        'Jan',
+        'Feb',
+        'Mar',
+        'Apr',
+        'May',
+        'Jun',
+        'Jul',
+        'Aug',
+        'Sep',
+        'Oct',
+        'Nov',
+        'Dec',
+      ];
+
+      if (granularity === 'monthly') {
+        const months = getRecentIstMonths(6, nowFn());
+        const startUtc = getIstMonthRangeUtc(months[0]!).startUtc;
+        const endUtc = getIstMonthRangeUtc(months[months.length - 1]!).endUtc;
+
+        const res = await pool.query<{
+          period: string;
+          total_sales: string;
+          credit_added: string;
+          payments_collected: string;
+        }>(
+          `SELECT
+             to_char(t.created_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM') AS period,
+             (
+               COALESCE(SUM(CASE WHEN t.transaction_type = 'SALE' THEN t.amount ELSE 0 END), 0)
+               - COALESCE(
+                   SUM(
+                     CASE
+                       WHEN t.transaction_type = 'REVERSAL' AND orig.transaction_type = 'SALE'
+                       THEN t.amount
+                       ELSE 0
+                     END
+                   ),
+                   0
+                 )
+             )::numeric(14,2)::text AS total_sales,
+             COALESCE(
+               SUM(CASE WHEN t.transaction_type = 'CREDIT' THEN t.amount ELSE 0 END),
+               0
+             )::numeric(14,2)::text AS credit_added,
+             COALESCE(
+               SUM(CASE WHEN t.transaction_type = 'PAYMENT' THEN t.amount ELSE 0 END),
+               0
+             )::numeric(14,2)::text AS payments_collected
+           FROM public.transactions t
+           LEFT JOIN public.transactions orig
+             ON orig.business_id = t.business_id
+            AND orig.id = t.reverses_transaction_id
+           WHERE t.business_id = $1
+             AND t.created_at >= $2
+             AND t.created_at < $3
+           GROUP BY period
+           ORDER BY period ASC`,
+          [businessId, startUtc, endUtc],
+        );
+
+        const byMonth = new Map(res.rows.map((r) => [r.period, r]));
+        const points: TrendPoint[] = months.map((period) => {
+          const [yyyy, mm] = period.split('-');
+          const mLabel = monthNames[Number(mm) - 1] ?? mm;
+          const found = byMonth.get(period);
+          return {
+            period,
+            label: `${mLabel} ${yyyy!.slice(2)}`,
+            total_sales: found?.total_sales ?? '0.00',
+            credit_added: found?.credit_added ?? '0.00',
+            payments_collected: found?.payments_collected ?? '0.00',
+          };
+        });
+
+        return {
+          granularity,
+          timezone: 'Asia/Kolkata',
+          points,
+        };
+      }
+
+      const dates = getRecentIstDates(14, nowFn());
+      const startUtc = getIstDayRangeUtc(dates[0]!).startUtc;
+      const endUtc = getIstDayRangeUtc(dates[dates.length - 1]!).endUtc;
+
+      const res = await pool.query<{
+        period: string;
+        total_sales: string;
+        credit_added: string;
+        payments_collected: string;
+      }>(
+        `SELECT
+           (t.created_at AT TIME ZONE 'Asia/Kolkata')::date::text AS period,
+           (
+             COALESCE(SUM(CASE WHEN t.transaction_type = 'SALE' THEN t.amount ELSE 0 END), 0)
+             - COALESCE(
+                 SUM(
+                   CASE
+                     WHEN t.transaction_type = 'REVERSAL' AND orig.transaction_type = 'SALE'
+                     THEN t.amount
+                     ELSE 0
+                   END
+                 ),
+                 0
+               )
+           )::numeric(14,2)::text AS total_sales,
+           COALESCE(
+             SUM(CASE WHEN t.transaction_type = 'CREDIT' THEN t.amount ELSE 0 END),
+             0
+           )::numeric(14,2)::text AS credit_added,
+           COALESCE(
+             SUM(CASE WHEN t.transaction_type = 'PAYMENT' THEN t.amount ELSE 0 END),
+             0
+           )::numeric(14,2)::text AS payments_collected
+         FROM public.transactions t
+         LEFT JOIN public.transactions orig
+           ON orig.business_id = t.business_id
+          AND orig.id = t.reverses_transaction_id
+         WHERE t.business_id = $1
+           AND t.created_at >= $2
+           AND t.created_at < $3
+         GROUP BY period
+         ORDER BY period ASC`,
+        [businessId, startUtc, endUtc],
+      );
+
+      const byDate = new Map(res.rows.map((r) => [r.period, r]));
+      const points: TrendPoint[] = dates.map((period) => {
+        const [, mm, dd] = period.split('-');
+        const mLabel = monthNames[Number(mm) - 1] ?? mm;
+        const found = byDate.get(period);
+        return {
+          period,
+          label: `${Number(dd)} ${mLabel}`,
+          total_sales: found?.total_sales ?? '0.00',
+          credit_added: found?.credit_added ?? '0.00',
+          payments_collected: found?.payments_collected ?? '0.00',
+        };
+      });
+
+      return {
+        granularity: 'daily',
+        timezone: 'Asia/Kolkata',
+        points,
+      };
+    },
+
+    async getOutstandingReport(businessId: string): Promise<OutstandingReport> {
+      const [customersRes, totalRes] = await Promise.all([
+        pool.query<CustomerWithBalance>(
+          `SELECT
+             c.id,
+             c.business_id,
+             c.name,
+             c.name_normalized,
+             c.phone,
+             c.archived_at::text AS archived_at,
+             c.created_at::text AS created_at,
+             COALESCE(cb.balance, 0)::numeric(14,2)::text AS balance
+           FROM public.customers c
+           LEFT JOIN public.customer_balances cb
+             ON cb.business_id = c.business_id
+            AND cb.customer_id = c.id
+           WHERE c.business_id = $1
+             AND c.archived_at IS NULL
+             AND COALESCE(cb.balance, 0) <> 0
+           ORDER BY COALESCE(cb.balance, 0) DESC, c.name ASC`,
+          [businessId],
+        ),
+        pool.query<{ total_outstanding: string }>(
+          `SELECT COALESCE(SUM(amount), 0)::numeric(14,2)::text AS total_outstanding
+           FROM public.ledger_entries
+           WHERE business_id = $1`,
+          [businessId],
+        ),
+      ]);
+
+      let advancePaise = 0n;
+      for (const row of customersRes.rows) {
+        const balPaise = parseDecimalToPaise(row.balance, { allowNegative: true }) ?? 0n;
+        if (balPaise < 0n) {
+          advancePaise += -balPaise;
+        }
+      }
+
+      return {
+        total_outstanding: totalRes.rows[0]?.total_outstanding ?? '0.00',
+        total_advance: formatPaiseToDecimal(advancePaise),
+        customers: customersRes.rows,
       };
     },
   };

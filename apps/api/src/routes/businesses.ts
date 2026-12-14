@@ -2,8 +2,10 @@ import { Router, type RequestHandler } from 'express';
 import {
   BusinessDetailResponseSchema,
   BusinessesListResponseSchema,
+  BusinessMembersResponseSchema,
   UpdateBusinessBodySchema,
   type Business,
+  type BusinessMemberItem,
   type BusinessWithRole,
 } from '@hisabai/shared';
 import { AppError } from '../middleware/errorHandler.js';
@@ -58,6 +60,46 @@ export function createBusinessesRouter({
 
     res.status(200).json(payload);
   });
+
+  router.get(
+    '/api/businesses/:id/members',
+    requireAuth,
+    resolveBusiness,
+    requireRole('owner', 'manager', 'staff'),
+    async (req, res) => {
+      const currentBusiness = req.business!;
+
+      const membersResult = await pool.query<BusinessMemberItem>(
+        `SELECT
+           bm.id,
+           bm.user_id,
+           bm.role,
+           bm.status,
+           u.name,
+           u.phone_e164,
+           bm.created_at::text AS created_at
+         FROM public.business_members bm
+         INNER JOIN public.users_profile u
+           ON u.id = bm.user_id
+         WHERE bm.business_id = $1
+           AND bm.status <> 'removed'
+         ORDER BY
+           CASE bm.role
+             WHEN 'owner' THEN 1
+             WHEN 'manager' THEN 2
+             ELSE 3
+           END ASC,
+           bm.created_at ASC`,
+        [currentBusiness.id],
+      );
+
+      const payload = BusinessMembersResponseSchema.parse({
+        members: membersResult.rows,
+      });
+
+      res.status(200).json(payload);
+    },
+  );
 
   router.patch(
     '/api/businesses/:id',

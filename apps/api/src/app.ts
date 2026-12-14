@@ -183,7 +183,12 @@ export function createApp(deps: CreateAppDeps): Express {
       createTransactionsRouter({ ledgerService }),
     );
     app.use('/api/ledger', requireAuth, resolveBusiness, createLedgerRouter({ ledgerService }));
-    app.use('/api/reports', requireAuth, resolveBusiness, createReportsRouter({ ledgerService }));
+    app.use(
+      '/api/reports',
+      requireAuth,
+      resolveBusiness,
+      createReportsRouter({ ledgerService, customerService }),
+    );
   }
   deps.registerExtraRoutes?.(app);
 

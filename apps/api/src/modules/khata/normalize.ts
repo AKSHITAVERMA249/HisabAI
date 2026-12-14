@@ -125,6 +125,10 @@ export function getIstDateString(date: Date = new Date()): string {
   return `${year}-${month}-${day}`;
 }
 
+export function getIstMonthString(date: Date = new Date()): string {
+  return getIstDateString(date).slice(0, 7);
+}
+
 export function getIstDayRangeUtc(dateStr: string): { startUtc: string; endUtc: string } {
   const [year, month, day] = dateStr.split('-').map(Number);
   const startMs = Date.UTC(year!, month! - 1, day!, 0, 0, 0, 0) - IST_OFFSET_MS;
@@ -133,4 +137,62 @@ export function getIstDayRangeUtc(dateStr: string): { startUtc: string; endUtc: 
     startUtc: new Date(startMs).toISOString(),
     endUtc: new Date(endMs).toISOString(),
   };
+}
+
+export function getIstMonthRangeUtc(monthStr: string): {
+  startUtc: string;
+  endUtc: string;
+  daysInMonth: number;
+  dates: string[];
+} {
+  const [year, month] = monthStr.split('-').map(Number);
+  const startMs = Date.UTC(year!, month! - 1, 1, 0, 0, 0, 0) - IST_OFFSET_MS;
+  const nextMonthStartMs = Date.UTC(year!, month!, 1, 0, 0, 0, 0) - IST_OFFSET_MS;
+  const daysInMonth = Math.round((nextMonthStartMs - startMs) / DAY_MS);
+  const dates: string[] = [];
+  for (let day = 1; day <= daysInMonth; day += 1) {
+    dates.push(`${monthStr}-${String(day).padStart(2, '0')}`);
+  }
+  return {
+    startUtc: new Date(startMs).toISOString(),
+    endUtc: new Date(nextMonthStartMs).toISOString(),
+    daysInMonth,
+    dates,
+  };
+}
+
+export function getRecentIstDates(count: number, endDate: Date = new Date()): string[] {
+  const result: string[] = [];
+  for (let i = count - 1; i >= 0; i -= 1) {
+    result.push(getIstDateString(new Date(endDate.getTime() - i * DAY_MS)));
+  }
+  return result;
+}
+
+export function getRecentIstMonths(count: number, endDate: Date = new Date()): string[] {
+  const istShifted = new Date(endDate.getTime() + IST_OFFSET_MS);
+  const endYear = istShifted.getUTCFullYear();
+  const endMonthIndex = istShifted.getUTCMonth();
+  const months: string[] = [];
+  for (let i = count - 1; i >= 0; i -= 1) {
+    const dt = new Date(Date.UTC(endYear, endMonthIndex - i, 1));
+    const y = dt.getUTCFullYear();
+    const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
+    months.push(`${y}-${m}`);
+  }
+  return months;
+}
+
+export function formatIstDateTime(isoString: string): string {
+  const parsed = new Date(isoString);
+  if (Number.isNaN(parsed.getTime())) {
+    return isoString;
+  }
+  const istShifted = new Date(parsed.getTime() + IST_OFFSET_MS);
+  const yyyy = istShifted.getUTCFullYear();
+  const mm = String(istShifted.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(istShifted.getUTCDate()).padStart(2, '0');
+  const hh = String(istShifted.getUTCHours()).padStart(2, '0');
+  const min = String(istShifted.getUTCMinutes()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd} ${hh}:${min} IST`;
 }

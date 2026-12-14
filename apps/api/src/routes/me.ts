@@ -1,6 +1,8 @@
 import { Router, type RequestHandler } from 'express';
 import {
   MeResponseSchema,
+  UpdateMeBodySchema,
+  UserProfileSchema,
   type BusinessMembershipSummary,
   type BusinessRole,
   type BusinessStatus,
@@ -8,6 +10,7 @@ import {
   type MembershipStatus,
   type UserProfile,
 } from '@hisabai/shared';
+import { AppError } from '../middleware/errorHandler.js';
 import type { DbQueryable } from '../services/auditLog.js';
 
 export interface MeRouterDeps {
@@ -92,6 +95,33 @@ export function createMeRouter({ pool, requireAuth }: MeRouterDeps): Router {
     });
 
     res.status(200).json(payload);
+  });
+
+  router.patch('/api/me', requireAuth, async (req, res) => {
+    const user = req.user!;
+    const body = UpdateMeBodySchema.parse(req.body);
+
+    const updated = await pool.query<UserProfile>(
+      `UPDATE public.users_profile
+       SET
+         language = COALESCE($2, language),
+         name = COALESCE($3, name)
+       WHERE id = $1
+       RETURNING
+         id,
+         phone_e164,
+         name,
+         language,
+         created_at::text AS created_at`,
+      [user.id, body.language ?? null, body.name ?? null],
+    );
+
+    const row = updated.rows[0];
+    if (!row) {
+      throw new AppError(404, 'NOT_FOUND', 'User profile not found');
+    }
+
+    res.status(200).json({ profile: UserProfileSchema.parse(row) });
   });
 
   return router;
