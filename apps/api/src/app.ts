@@ -16,10 +16,15 @@ import { requestIdMiddleware } from './middleware/requestId.js';
 import { createRequestLoggerMiddleware } from './middleware/requestLogger.js';
 import { createRequireAuth } from './middleware/requireAuth.js';
 import { createResolveBusiness } from './middleware/resolveBusiness.js';
+import { createCustomerService } from './modules/khata/customerService.js';
+import { createLedgerService } from './modules/khata/ledgerService.js';
 import { createAuthRouter } from './routes/auth.js';
 import { createBusinessesRouter } from './routes/businesses.js';
+import { createCustomersRouter } from './routes/customers.js';
 import { createHealthRouter } from './routes/health.js';
+import { createLedgerRouter, createReportsRouter } from './routes/ledger.js';
 import { createMeRouter } from './routes/me.js';
+import { createTransactionsRouter } from './routes/transactions.js';
 import type { DbPoolLike } from './services/auditLog.js';
 import { createMagicLinkService, type ExchangeUserForSessionFn } from './services/magicLink.js';
 
@@ -30,6 +35,7 @@ export interface CreateAppDeps {
   pool?: DbPoolLike;
   verifyAuthToken?: VerifyAuthTokenFn;
   exchangeUserForSession?: ExchangeUserForSessionFn;
+  now?: () => Date;
   registerExtraRoutes?: (app: Express) => void;
 }
 
@@ -110,9 +116,32 @@ export function createApp(deps: CreateAppDeps): Express {
       exchangeUserForSession: deps.exchangeUserForSession,
     });
 
+    const customerService = createCustomerService(deps.pool);
+    const ledgerService = createLedgerService({
+      pool: deps.pool,
+      maxTransactionAmountInr: env.MAX_TRANSACTION_AMOUNT_INR,
+      now: deps.now,
+    });
+
     app.use(createAuthRouter({ env, consumeMagicLink: magicLinkService.consumeMagicLink }));
     app.use(createMeRouter({ pool: deps.pool, requireAuth }));
     app.use(createBusinessesRouter({ pool: deps.pool, requireAuth, resolveBusiness }));
+
+    // Khata routes mount requireAuth + resolveBusiness at the prefix before sub-route :id params
+    app.use(
+      '/api/customers',
+      requireAuth,
+      resolveBusiness,
+      createCustomersRouter({ customerService }),
+    );
+    app.use(
+      '/api/transactions',
+      requireAuth,
+      resolveBusiness,
+      createTransactionsRouter({ ledgerService }),
+    );
+    app.use('/api/ledger', requireAuth, resolveBusiness, createLedgerRouter({ ledgerService }));
+    app.use('/api/reports', requireAuth, resolveBusiness, createReportsRouter({ ledgerService }));
   }
   deps.registerExtraRoutes?.(app);
 
