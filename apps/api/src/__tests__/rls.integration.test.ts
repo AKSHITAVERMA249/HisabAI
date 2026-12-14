@@ -250,6 +250,32 @@ describe('PostgreSQL RLS & append-only audit_logs integration', () => {
     expect(rpcRole.error).not.toBeNull();
   });
 
+  it('keeps onboarding_sessions and magic_link_tokens unreadable and unwritable by anon and authenticated roles', async () => {
+    for (const table of ['onboarding_sessions', 'magic_link_tokens']) {
+      const anonRead = await anonClient.from(table).select('*');
+      expect(anonRead.data).toBeNull();
+      expect(anonRead.error).not.toBeNull();
+
+      const authRead = await userA.client.from(table).select('*');
+      expect(authRead.data).toBeNull();
+      expect(authRead.error).not.toBeNull();
+    }
+
+    const authInsertSession = await userA.client.from('onboarding_sessions').insert({
+      phone_e164: '+919999999999',
+      state: 'NEW',
+      expires_at: new Date().toISOString(),
+    });
+    expect(authInsertSession.error).not.toBeNull();
+
+    const authInsertMagic = await userA.client.from('magic_link_tokens').insert({
+      user_id: userA.id,
+      token_hash: 'fakehash',
+      expires_at: new Date().toISOString(),
+    });
+    expect(authInsertMagic.error).not.toBeNull();
+  });
+
   it('blocks client INSERT/UPDATE/DELETE on businesses, business_members, and audit_logs, and allows only own users_profile UPDATE', async () => {
     const bizInsert = await userA.client
       .from('businesses')
