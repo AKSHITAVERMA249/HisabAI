@@ -13,6 +13,7 @@
     "format:check": "prettier --check .",
     "typecheck": "pnpm --filter @hisabai/shared build && pnpm --filter @hisabai/api typecheck && pnpm --filter @hisabai/web typecheck",
     "test": "pnpm --filter @hisabai/shared build && pnpm --filter @hisabai/api test && pnpm --filter @hisabai/web test",
+    "test:e2e": "pnpm --filter @hisabai/shared build && pnpm --filter @hisabai/web test:e2e",
     "onboard:simulate": "pnpm --filter @hisabai/shared build && pnpm --filter @hisabai/api exec tsx ../../scripts/onboard-simulate.ts",
     "wa:simulate": "pnpm --filter @hisabai/shared build && pnpm --filter @hisabai/api exec tsx ../../scripts/wa-simulate.ts",
     "db:start": "supabase start",

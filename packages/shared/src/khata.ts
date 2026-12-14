@@ -155,9 +155,14 @@ export const UpdateCustomerBodySchema = z
     'At least one field (name, phone, or archived) must be provided',
   );
 
+export const CustomerFilterSchema = z.enum(['all', 'due', 'settled', 'advance']);
+
 export const CustomerSearchQuerySchema = z.object({
   q: z.string().trim().optional(),
   include_archived: z.enum(['true', 'false']).optional(),
+  filter: CustomerFilterSchema.optional(),
+  limit: z.coerce.number().int().min(1).max(100).optional(),
+  offset: z.coerce.number().int().min(0).optional(),
 });
 
 export const CreateTransactionBodySchema = z
@@ -212,6 +217,8 @@ export const TransactionListQuerySchema = z.object({
   type: TransactionTypeSchema.optional(),
   from: IsoDateOnlySchema.optional(),
   to: IsoDateOnlySchema.optional(),
+  limit: z.coerce.number().int().min(1).max(100).optional(),
+  offset: z.coerce.number().int().min(0).optional(),
 });
 
 export const StatementQuerySchema = z.object({
@@ -221,6 +228,27 @@ export const StatementQuerySchema = z.object({
 
 export const DailyReportQuerySchema = z.object({
   date: IsoDateOnlySchema.optional(),
+});
+
+export const IsoMonthSchema = z
+  .string()
+  .trim()
+  .regex(/^\d{4}-(0[1-9]|1[0-2])$/, 'Month must be in YYYY-MM format');
+
+export const MonthlyReportQuerySchema = z.object({
+  month: IsoMonthSchema.optional(),
+});
+
+export const TrendGranularitySchema = z.enum(['daily', 'monthly']);
+
+export const TrendReportQuerySchema = z.object({
+  granularity: TrendGranularitySchema.default('daily'),
+});
+
+export const StatementPdfQuerySchema = z.object({
+  customer_id: z.string().uuid('Invalid customer_id'),
+  from: IsoDateOnlySchema.optional(),
+  to: IsoDateOnlySchema.optional(),
 });
 
 export const TransactionRecordSchema = z.object({
@@ -234,6 +262,8 @@ export const TransactionRecordSchema = z.object({
   created_by: z.string().uuid(),
   created_at: z.string(),
   reverses_transaction_id: z.string().uuid().nullable(),
+  customer_name: z.string().nullable().optional(),
+  is_reversed: z.boolean().optional(),
 });
 
 export const LedgerEntrySchema = z.object({
@@ -257,6 +287,47 @@ export const DailySummarySchema = z.object({
   transaction_count: z.number().int().nonnegative(),
 });
 
+export const MonthlyDayBreakdownSchema = z.object({
+  date: IsoDateOnlySchema,
+  total_sales: z.string(),
+  credit_added: z.string(),
+  payments_collected: z.string(),
+  transaction_count: z.number().int().nonnegative(),
+});
+
+export const MonthlyReportSchema = z.object({
+  month: IsoMonthSchema,
+  timezone: z.literal('Asia/Kolkata'),
+  total_sales: z.string(),
+  credit_added: z.string(),
+  payments_collected: z.string(),
+  net_adjustments: z.string(),
+  total_outstanding: z.string(),
+  transaction_count: z.number().int().nonnegative(),
+  days: z.array(MonthlyDayBreakdownSchema),
+});
+
+export const TrendPointSchema = z.object({
+  period: z.string(),
+  label: z.string(),
+  total_sales: z.string(),
+  credit_added: z.string(),
+  payments_collected: z.string(),
+});
+
+export const TrendReportSchema = z.object({
+  granularity: TrendGranularitySchema,
+  timezone: z.literal('Asia/Kolkata'),
+  points: z.array(TrendPointSchema),
+});
+
+export const OutstandingReportSchema = z.object({
+  total_outstanding: z.string(),
+  total_advance: z.string(),
+  customers: z.array(CustomerWithBalanceSchema),
+});
+
+export type CustomerFilter = z.infer<typeof CustomerFilterSchema>;
 export type TransactionType = z.infer<typeof TransactionTypeSchema>;
 export type Customer = z.infer<typeof CustomerSchema>;
 export type CustomerWithBalance = z.infer<typeof CustomerWithBalanceSchema>;
@@ -267,3 +338,9 @@ export type ReverseTransactionBody = z.infer<typeof ReverseTransactionBodySchema
 export type TransactionRecord = z.infer<typeof TransactionRecordSchema>;
 export type LedgerEntry = z.infer<typeof LedgerEntrySchema>;
 export type DailySummary = z.infer<typeof DailySummarySchema>;
+export type MonthlyDayBreakdown = z.infer<typeof MonthlyDayBreakdownSchema>;
+export type MonthlyReport = z.infer<typeof MonthlyReportSchema>;
+export type TrendGranularity = z.infer<typeof TrendGranularitySchema>;
+export type TrendPoint = z.infer<typeof TrendPointSchema>;
+export type TrendReport = z.infer<typeof TrendReportSchema>;
+export type OutstandingReport = z.infer<typeof OutstandingReportSchema>;
