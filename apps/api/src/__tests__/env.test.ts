@@ -25,7 +25,7 @@ describe('API environment configuration', () => {
     expect(env.PORT).toBe(3001);
     expect(env.APP_VERSION).toBe('0.1.0');
     expect(env.LOG_LEVEL).toBe('info');
-    expect(env.corsAllowedOrigins).toEqual(['http://localhost:5173']);
+    expect(env.corsAllowedOrigins).toEqual(['http://localhost:5173', 'http://localhost:5175']);
     expect(env.RATE_LIMIT_WINDOW_MS).toBe(60_000);
     expect(env.RATE_LIMIT_MAX_REQUESTS).toBe(100);
     expect(env.DATABASE_URL).toBe(VALID_ENV.DATABASE_URL);
