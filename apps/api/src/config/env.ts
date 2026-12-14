@@ -56,6 +56,7 @@ const rawApiEnvSchema = z.object({
   WEB_APP_URL: z.string().url().default('http://localhost:5173'),
   MAGIC_LINK_RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(900_000),
   MAGIC_LINK_RATE_LIMIT_MAX_REQUESTS: z.coerce.number().int().positive().default(10),
+  MAX_TRANSACTION_AMOUNT_INR: z.coerce.number().int().positive().default(1_000_000),
   DATABASE_URL: z.string().url(),
   SUPABASE_URL: z.string().url(),
   SUPABASE_ANON_KEY: z.string().min(1),
@@ -75,6 +76,7 @@ export interface ApiEnv {
   WEB_APP_URL: string;
   MAGIC_LINK_RATE_LIMIT_WINDOW_MS: number;
   MAGIC_LINK_RATE_LIMIT_MAX_REQUESTS: number;
+  MAX_TRANSACTION_AMOUNT_INR: number;
   DATABASE_URL: string;
   SUPABASE_URL: string;
   SUPABASE_ANON_KEY: string;
@@ -96,6 +98,7 @@ export function parseEnv(raw: Record<string, string | undefined>): ApiEnv {
     WEB_APP_URL: parsed.WEB_APP_URL.replace(/\/+$/, ''),
     MAGIC_LINK_RATE_LIMIT_WINDOW_MS: parsed.MAGIC_LINK_RATE_LIMIT_WINDOW_MS,
     MAGIC_LINK_RATE_LIMIT_MAX_REQUESTS: parsed.MAGIC_LINK_RATE_LIMIT_MAX_REQUESTS,
+    MAX_TRANSACTION_AMOUNT_INR: parsed.MAX_TRANSACTION_AMOUNT_INR,
     DATABASE_URL: parsed.DATABASE_URL,
     SUPABASE_URL: parsed.SUPABASE_URL,
     SUPABASE_ANON_KEY: parsed.SUPABASE_ANON_KEY,
