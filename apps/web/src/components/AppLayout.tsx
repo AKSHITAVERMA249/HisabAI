@@ -8,10 +8,17 @@ import { PageSkeleton } from './Skeleton';
 function NavIcon({
   name,
 }: {
-  name: 'dashboard' | 'customers' | 'transactions' | 'reports' | 'settings';
+  name: 'dashboard' | 'dairy' | 'customers' | 'transactions' | 'reports' | 'settings';
 }) {
   const cls = 'h-5 w-5 shrink-0';
   switch (name) {
+    case 'dairy':
+      return (
+        <svg className={cls} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}>
+          <path d="M8 2h8l1 5v13a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2V7l1-5z" />
+          <path d="M7 11h10" />
+        </svg>
+      );
     case 'dashboard':
       return (
         <svg className={cls} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}>
@@ -94,9 +101,12 @@ export function ProtectedShell({ children }: { children?: ReactNode }) {
   const navItems: Array<{
     to: string;
     label: string;
-    icon: 'dashboard' | 'customers' | 'transactions' | 'reports' | 'settings';
+    icon: 'dashboard' | 'dairy' | 'customers' | 'transactions' | 'reports' | 'settings';
   }> = [
     { to: '/dashboard', label: t.nav.dashboard, icon: 'dashboard' },
+    ...(activeBiz?.business_type === 'dairy'
+      ? [{ to: '/dairy', label: t.nav.dairy, icon: 'dairy' as const }]
+      : []),
     { to: '/customers', label: t.nav.customers, icon: 'customers' },
     { to: '/transactions', label: t.nav.transactions, icon: 'transactions' },
     { to: '/reports', label: t.nav.reports, icon: 'reports' },
@@ -246,7 +256,7 @@ export function ProtectedShell({ children }: { children?: ReactNode }) {
       {/* Mobile bottom nav */}
       <nav
         aria-label="Mobile navigation"
-        className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-5 border-t border-slate-200 bg-white md:hidden"
+        className={`fixed inset-x-0 bottom-0 z-30 grid ${navItems.length === 6 ? 'grid-cols-6' : 'grid-cols-5'} border-t border-slate-200 bg-white md:hidden`}
       >
         {navItems.map((item) => (
           <NavLink

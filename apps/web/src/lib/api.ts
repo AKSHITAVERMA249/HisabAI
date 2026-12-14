@@ -2,14 +2,27 @@ import type {
   BusinessMembersResponse,
   BusinessRole,
   CreateCustomerBody,
+  CreateFatSnfRateBody,
+  CreateMilkRateBody,
   CreateTransactionBody,
   CustomerFilter,
+  CustomerMonthlyMilkTotal,
   CustomerWithBalance,
   DailySummary,
+  DairyDailySummary,
+  DairySettings,
+  GenerateSettlementBody,
   MeResponse,
+  MilkFatSnfRate,
+  MilkRate,
+  MilkRecord,
+  MilkSession,
   MonthlyReport,
   OutstandingReport,
+  RecordMilkEntryBody,
+  ReverseSettlementBody,
   ReverseTransactionBody,
+  SettlementRecord,
   TransactionRecord,
   TransactionType,
   TrendGranularity,
@@ -359,6 +372,162 @@ export const apiClient = {
     const filename = match?.[1] ?? 'hisabai-report.pdf';
     const blob = await response.blob();
     return { blob, filename };
+  },
+
+  getDairySettings(token: string, businessId: string): Promise<{ settings: DairySettings }> {
+    return apiRequest<{ settings: DairySettings }>('/api/dairy/settings', { token, businessId });
+  },
+
+  updateDairySettings(
+    token: string,
+    businessId: string,
+    allowMultipleEntriesPerSession: boolean,
+  ): Promise<{ settings: DairySettings }> {
+    return apiRequest<{ settings: DairySettings }>('/api/dairy/settings', {
+      method: 'PATCH',
+      token,
+      businessId,
+      body: { allow_multiple_entries_per_session: allowMultipleEntriesPerSession },
+    });
+  },
+
+  listMilkRates(token: string, businessId: string): Promise<{ rates: MilkRate[] }> {
+    return apiRequest<{ rates: MilkRate[] }>('/api/dairy/rates', { token, businessId });
+  },
+
+  createMilkRate(
+    token: string,
+    businessId: string,
+    body: CreateMilkRateBody,
+  ): Promise<{ rate: MilkRate }> {
+    return apiRequest<{ rate: MilkRate }>('/api/dairy/rates', {
+      method: 'POST',
+      token,
+      businessId,
+      body,
+    });
+  },
+
+  listFatSnfRates(token: string, businessId: string): Promise<{ rates: MilkFatSnfRate[] }> {
+    return apiRequest<{ rates: MilkFatSnfRate[] }>('/api/dairy/rate-chart', { token, businessId });
+  },
+
+  createFatSnfRate(
+    token: string,
+    businessId: string,
+    body: CreateFatSnfRateBody,
+  ): Promise<{ rate: MilkFatSnfRate }> {
+    return apiRequest<{ rate: MilkFatSnfRate }>('/api/dairy/rate-chart', {
+      method: 'POST',
+      token,
+      businessId,
+      body,
+    });
+  },
+
+  listMilkRecords(
+    token: string,
+    businessId: string,
+    query?: {
+      date?: string;
+      from?: string;
+      to?: string;
+      session?: MilkSession;
+      customer_id?: string;
+    },
+  ): Promise<{ records: MilkRecord[] }> {
+    return apiRequest<{ records: MilkRecord[] }>('/api/dairy/records', {
+      token,
+      businessId,
+      params: query,
+    });
+  },
+
+  recordMilkEntry(
+    token: string,
+    businessId: string,
+    body: RecordMilkEntryBody,
+  ): Promise<{ record: MilkRecord; deduplicated: boolean }> {
+    return apiRequest<{ record: MilkRecord; deduplicated: boolean }>('/api/dairy/records', {
+      method: 'POST',
+      token,
+      businessId,
+      body,
+    });
+  },
+
+  getDairySummary(
+    token: string,
+    businessId: string,
+    date?: string,
+  ): Promise<{ summary: DairyDailySummary }> {
+    return apiRequest<{ summary: DairyDailySummary }>('/api/dairy/summary', {
+      token,
+      businessId,
+      params: { date },
+    });
+  },
+
+  getDairyMonthly(
+    token: string,
+    businessId: string,
+    month?: string,
+  ): Promise<{
+    month: string;
+    period_start: string;
+    period_end: string;
+    customers: CustomerMonthlyMilkTotal[];
+  }> {
+    return apiRequest('/api/dairy/monthly', {
+      token,
+      businessId,
+      params: { month },
+    });
+  },
+
+  listSettlements(
+    token: string,
+    businessId: string,
+    customerId?: string,
+  ): Promise<{ settlements: SettlementRecord[] }> {
+    return apiRequest<{ settlements: SettlementRecord[] }>('/api/dairy/settlements', {
+      token,
+      businessId,
+      params: { customer_id: customerId },
+    });
+  },
+
+  generateSettlement(
+    token: string,
+    businessId: string,
+    body: GenerateSettlementBody,
+  ): Promise<{ settlement: SettlementRecord; deduplicated: boolean }> {
+    return apiRequest<{ settlement: SettlementRecord; deduplicated: boolean }>(
+      '/api/dairy/settlements',
+      {
+        method: 'POST',
+        token,
+        businessId,
+        body,
+      },
+    );
+  },
+
+  reverseSettlement(
+    token: string,
+    businessId: string,
+    settlementId: string,
+    body: ReverseSettlementBody,
+  ): Promise<{ settlement: SettlementRecord }> {
+    return apiRequest<{ settlement: SettlementRecord }>(
+      `/api/dairy/settlements/${settlementId}/reverse`,
+      {
+        method: 'POST',
+        token,
+        businessId,
+        body,
+      },
+    );
   },
 };
 

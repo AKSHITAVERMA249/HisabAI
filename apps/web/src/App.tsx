@@ -7,6 +7,7 @@ import { I18nProvider } from './lib/i18n';
 
 const LoginPage = lazy(() => import('./pages/LoginPage'));
 const DashboardPage = lazy(() => import('./pages/DashboardPage'));
+const DairyPage = lazy(() => import('./pages/DairyPage'));
 const CustomersPage = lazy(() => import('./pages/CustomersPage'));
 const CustomerProfilePage = lazy(() => import('./pages/CustomerProfilePage'));
 const TransactionsPage = lazy(() => import('./pages/TransactionsPage'));
@@ -20,6 +21,7 @@ export function AppRoutes() {
         <Route path="/login" element={<LoginPage />} />
         <Route element={<ProtectedShell />}>
           <Route path="/dashboard" element={<DashboardPage />} />
+          <Route path="/dairy" element={<DairyPage />} />
           <Route path="/customers" element={<CustomersPage />} />
           <Route path="/customers/:id" element={<CustomerProfilePage />} />
           <Route path="/transactions" element={<TransactionsPage />} />

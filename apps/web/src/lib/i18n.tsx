@@ -5,6 +5,7 @@ export interface Messages {
   tagline: string;
   nav: {
     dashboard: string;
+    dairy: string;
     customers: string;
     transactions: string;
     reports: string;
@@ -169,6 +170,7 @@ const HINGLISH_MESSAGES: Messages = {
   tagline: 'Aapka Hisaab, Ab AI Ke Saath.',
   nav: {
     dashboard: 'Dashboard',
+    dairy: 'Doodh / Dairy',
     customers: 'Grahak',
     transactions: 'Len-Den',
     reports: 'Reports',
@@ -337,6 +339,7 @@ const ENGLISH_MESSAGES: Messages = {
   tagline: 'Aapka Hisaab, Ab AI Ke Saath.',
   nav: {
     dashboard: 'Dashboard',
+    dairy: 'Dairy',
     customers: 'Customers',
     transactions: 'Transactions',
     reports: 'Reports',
