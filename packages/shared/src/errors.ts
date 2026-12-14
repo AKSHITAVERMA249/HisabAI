@@ -7,6 +7,8 @@ export const ApiErrorCodeSchema = z.enum([
   'RATE_LIMITED',
   'UNAUTHORIZED',
   'FORBIDDEN',
+  'MFA_REQUIRED',
+  'SUPPORT_GRANT_REQUIRED',
   'CONFLICT',
   'INTERNAL_ERROR',
   'SERVICE_UNAVAILABLE',
