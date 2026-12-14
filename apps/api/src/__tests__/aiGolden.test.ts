@@ -831,6 +831,57 @@ const GOLDEN_DATASET: GoldenCase[] = [
         'Ramesh ke liye kya karna hai — udhaar likhna hai, jama likhna hai, ya balance dekhna hai?',
     },
   },
+  // add_milk_record & get_milk_summary — 4 dairy cases (SPEC 09)
+  {
+    id: 66,
+    utterance: 'Ramesh ka subah 10 litre doodh likh do',
+    expectedIntent: 'add_milk_record',
+    simulatedModelOutput: {
+      intent: 'add_milk_record',
+      customer_name: 'Ramesh',
+      quantity_litres: 10,
+      session: 'morning',
+      confidence: 0.96,
+      requires_confirmation: true,
+    },
+  },
+  {
+    id: 67,
+    utterance: 'Suresh ka subah 8 litre aur Mohan ka shaam 6.5 litre doodh likh do',
+    expectedIntent: 'add_milk_record',
+    simulatedModelOutput: {
+      intent: 'add_milk_record',
+      entries: [
+        { customer_name: 'Suresh bhai', quantity_litres: 8, session: 'morning' },
+        { customer_name: 'Mohan', quantity_litres: 6.5, session: 'evening' },
+      ],
+      confidence: 0.94,
+      requires_confirmation: true,
+    },
+  },
+  {
+    id: 68,
+    utterance: 'Kishan ka doodh likho',
+    expectedIntent: 'add_milk_record',
+    expectMissingFields: true,
+    simulatedModelOutput: {
+      intent: 'add_milk_record',
+      customer_name: 'Kishan',
+      confidence: 0.85,
+      requires_confirmation: true,
+      missing_fields: ['quantity_litres', 'session'],
+      clarification_question: 'Kishan ka subah ya shaam kitne litre doodh likhna hai?',
+    },
+  },
+  {
+    id: 69,
+    utterance: 'aaj kitna doodh collection hua',
+    expectedIntent: 'get_milk_summary',
+    simulatedModelOutput: {
+      intent: 'get_milk_summary',
+      confidence: 0.95,
+    },
+  },
 ];
 
 describe('SPEC 05 Golden Test Set (65 Hinglish/Hindi utterances)', () => {

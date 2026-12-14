@@ -658,4 +658,134 @@ describe('PostgreSQL RLS & append-only audit_logs integration', () => {
     });
     expect(directPaymentInsert.error).not.toBeNull();
   });
+
+  it('enforces tenant isolation and write protection on dairy tables', async () => {
+    const dCustAId = crypto.randomUUID();
+    const dCustBId = crypto.randomUUID();
+    const dRateAId = crypto.randomUUID();
+    const dRateBId = crypto.randomUUID();
+    const dRecAId = crypto.randomUUID();
+    const dRecBId = crypto.randomUUID();
+
+    await pool.query(
+      `INSERT INTO public.customers (id, business_id, name, name_normalized)
+       VALUES ($1, $2, 'Dairy Farmer A', 'dairy farmer a'), ($3, $4, 'Dairy Farmer B', 'dairy farmer b')`,
+      [dCustAId, businessAId, dCustBId, businessBId],
+    );
+
+    await pool.query(
+      `INSERT INTO public.business_dairy_settings (business_id, allow_multiple_entries_per_session)
+       VALUES ($1, true), ($2, false)`,
+      [businessAId, businessBId],
+    );
+
+    await pool.query(
+      `INSERT INTO public.milk_rates (id, business_id, rate, effective_from)
+       VALUES ($1, $2, 60.00, '2026-12-01'), ($3, $4, 65.00, '2026-12-01')`,
+      [dRateAId, businessAId, dRateBId, businessBId],
+    );
+
+    await pool.query(
+      `INSERT INTO public.milk_fat_snf_rates (business_id, min_fat, max_fat, rate, effective_from)
+       VALUES ($1, 4.00, 5.00, 62.00, '2026-12-01'), ($2, 5.00, 6.00, 70.00, '2026-12-01')`,
+      [businessAId, businessBId],
+    );
+
+    await pool.query(
+      `INSERT INTO public.milk_records (
+         id, business_id, customer_id, record_date, session, quantity_litres, rate, total_amount, idempotency_key
+       )
+       VALUES
+         ($1, $2, $3, '2026-12-10', 'morning', 10.00, 60.00, 600.00, $4),
+         ($5, $6, $7, '2026-12-10', 'evening', 8.00, 65.00, 520.00, $8)`,
+      [
+        dRecAId,
+        businessAId,
+        dCustAId,
+        `rls_m_a_${runSuffix}`,
+        dRecBId,
+        businessBId,
+        dCustBId,
+        `rls_m_b_${runSuffix}`,
+      ],
+    );
+
+    const txAId = crypto.randomUUID();
+    const txBId = crypto.randomUUID();
+    await pool.query(
+      `INSERT INTO public.transactions (id, business_id, customer_id, transaction_type, amount, idempotency_key, created_by)
+       VALUES
+         ($1, $2, $3, 'PAYMENT', 600.00, $4, $9),
+         ($5, $6, $7, 'PAYMENT', 520.00, $8, $10)`,
+      [
+        txAId,
+        businessAId,
+        dCustAId,
+        `rls_tx_a_${runSuffix}`,
+        txBId,
+        businessBId,
+        dCustBId,
+        `rls_tx_b_${runSuffix}`,
+        userA.id,
+        userB.id,
+      ],
+    );
+
+    await pool.query(
+      `INSERT INTO public.settlements (
+         business_id, customer_id, period_start, period_end,
+         total_milk_amount, advances, deductions, net_payable,
+         idempotency_key, milk_ledger_transaction_id
+       )
+       VALUES
+         ($1, $2, '2026-12-01', '2026-12-15', 600.00, 0, 0, 600.00, $3, $4),
+         ($5, $6, '2026-12-01', '2026-12-15', 520.00, 0, 0, 520.00, $7, $8)`,
+      [
+        businessAId,
+        dCustAId,
+        `rls_st_a_${runSuffix}`,
+        txAId,
+        businessBId,
+        dCustBId,
+        `rls_st_b_${runSuffix}`,
+        txBId,
+      ],
+    );
+
+    const dSettingsRes = await userA.client.from('business_dairy_settings').select('business_id');
+    expect(dSettingsRes.error).toBeNull();
+    expect(dSettingsRes.data).toEqual([{ business_id: businessAId }]);
+
+    const dRatesRes = await userA.client.from('milk_rates').select('business_id');
+    expect(dRatesRes.error).toBeNull();
+    expect(dRatesRes.data).toEqual([{ business_id: businessAId }]);
+
+    const dChartRes = await userA.client.from('milk_fat_snf_rates').select('business_id');
+    expect(dChartRes.error).toBeNull();
+    expect(dChartRes.data).toEqual([{ business_id: businessAId }]);
+
+    const dRecRes = await userA.client.from('milk_records').select('business_id');
+    expect(dRecRes.error).toBeNull();
+    expect(dRecRes.data).toEqual([{ business_id: businessAId }]);
+
+    const dSettleRes = await userA.client.from('settlements').select('business_id');
+    expect(dSettleRes.error).toBeNull();
+    expect(dSettleRes.data).toEqual([{ business_id: businessAId }]);
+
+    const anonMilkRes = await anonClient.from('milk_records').select('*');
+    expect(anonMilkRes.data).toBeNull();
+    expect(anonMilkRes.error).not.toBeNull();
+
+    const directMilkInsert = await userA.client.from('milk_records').insert({
+      business_id: businessAId,
+      customer_id: dCustAId,
+      record_date: '2026-12-11',
+      session: 'morning',
+      quantity_litres: 5,
+      rate: 60,
+      total_amount: 300,
+      idempotency_key: `forged_milk_${runSuffix}`,
+    });
+    expect(directMilkInsert.error).not.toBeNull();
+  });
 });
