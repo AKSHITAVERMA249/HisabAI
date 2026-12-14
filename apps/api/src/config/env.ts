@@ -1,0 +1,120 @@
+import dotenv from 'dotenv';
+import { ZodError, z } from 'zod';
+
+const corsAllowedOriginsSchema = z
+  .string()
+  .min(1)
+  .default('http://localhost:5173')
+  .transform((value, ctx) => {
+    const origins = value
+      .split(',')
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0);
+
+    if (origins.length === 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Must contain at least one valid HTTP or HTTPS origin',
+      });
+      return z.NEVER;
+    }
+
+    for (const origin of origins) {
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(origin);
+      } catch {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'Every origin must be a valid URL',
+        });
+        return z.NEVER;
+      }
+
+      const isHttpProtocol = parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'https:';
+      if (!isHttpProtocol || parsedUrl.origin !== origin) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'Every origin must be an http: or https: origin without path or trailing slash',
+        });
+        return z.NEVER;
+      }
+    }
+
+    return origins;
+  });
+
+const rawApiEnvSchema = z.object({
+  NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+  PORT: z.coerce.number().int().min(1).max(65535).default(3001),
+  APP_VERSION: z.string().min(1).default('0.1.0'),
+  LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
+  CORS_ALLOWED_ORIGINS: corsAllowedOriginsSchema,
+  RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(60_000),
+  RATE_LIMIT_MAX_REQUESTS: z.coerce.number().int().positive().default(100),
+  DATABASE_URL: z.string().url(),
+  SUPABASE_URL: z.string().url(),
+  SUPABASE_ANON_KEY: z.string().min(1),
+  SUPABASE_SERVICE_ROLE_KEY: z.string().min(1),
+});
+
+export interface ApiEnv {
+  NODE_ENV: 'development' | 'test' | 'production';
+  PORT: number;
+  APP_VERSION: string;
+  LOG_LEVEL: 'fatal' | 'error' | 'warn' | 'info' | 'debug' | 'trace' | 'silent';
+  CORS_ALLOWED_ORIGINS: string;
+  corsAllowedOrigins: string[];
+  RATE_LIMIT_WINDOW_MS: number;
+  RATE_LIMIT_MAX_REQUESTS: number;
+  DATABASE_URL: string;
+  SUPABASE_URL: string;
+  SUPABASE_ANON_KEY: string;
+  SUPABASE_SERVICE_ROLE_KEY: string;
+}
+
+export function parseEnv(raw: Record<string, string | undefined>): ApiEnv {
+  const parsed = rawApiEnvSchema.parse(raw);
+  return {
+    NODE_ENV: parsed.NODE_ENV,
+    PORT: parsed.PORT,
+    APP_VERSION: parsed.APP_VERSION,
+    LOG_LEVEL: parsed.LOG_LEVEL,
+    CORS_ALLOWED_ORIGINS: parsed.CORS_ALLOWED_ORIGINS.join(','),
+    corsAllowedOrigins: parsed.CORS_ALLOWED_ORIGINS,
+    RATE_LIMIT_WINDOW_MS: parsed.RATE_LIMIT_WINDOW_MS,
+    RATE_LIMIT_MAX_REQUESTS: parsed.RATE_LIMIT_MAX_REQUESTS,
+    DATABASE_URL: parsed.DATABASE_URL,
+    SUPABASE_URL: parsed.SUPABASE_URL,
+    SUPABASE_ANON_KEY: parsed.SUPABASE_ANON_KEY,
+    SUPABASE_SERVICE_ROLE_KEY: parsed.SUPABASE_SERVICE_ROLE_KEY,
+  };
+}
+
+export function formatEnvValidationError(error: ZodError): string {
+  const lines = error.issues.map((issue) => {
+    const field = issue.path.length > 0 ? issue.path.join('.') : 'ENV';
+    return `  - ${field}: ${issue.message}`;
+  });
+  return `Invalid API environment configuration:\n${lines.join('\n')}\n`;
+}
+
+export function loadEnvOrExit(options?: { skipDotenv?: boolean }): ApiEnv {
+  const shouldSkipDotenv =
+    options?.skipDotenv === true || process.env.DOTENV_CONFIG_DISABLED === 'true';
+
+  if (!shouldSkipDotenv) {
+    dotenv.config({ quiet: true } as Parameters<typeof dotenv.config>[0]);
+  }
+
+  try {
+    return parseEnv(process.env);
+  } catch (error) {
+    if (error instanceof ZodError) {
+      process.stderr.write(formatEnvValidationError(error));
+    } else {
+      process.stderr.write('Invalid API environment configuration.\n');
+    }
+    process.exit(1);
+  }
+}

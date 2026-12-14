@@ -1,0 +1,9 @@
+node_modules
+dist
+coverage
+pnpm-lock.yaml
+supabase/.temp
+supabase/.branches
+supabase/config.jsonc
+*.log
+

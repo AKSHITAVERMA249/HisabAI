@@ -1,0 +1,124 @@
+import cors, { type CorsOptions } from 'cors';
+import express, { type Express } from 'express';
+import rateLimit from 'express-rate-limit';
+import helmet from 'helmet';
+import type { ApiError, DbStatus } from '@hisabai/shared';
+import type { ApiEnv } from './config/env.js';
+import { createLogger, type Logger } from './lib/logger.js';
+import {
+  createSupabaseAdminClient,
+  createSupabaseTokenVerifier,
+  type VerifyAuthTokenFn,
+} from './lib/supabase.js';
+import { AppError, createErrorHandler } from './middleware/errorHandler.js';
+import { initWebhookRawBody, rawBodyVerify } from './middleware/rawBody.js';
+import { requestIdMiddleware } from './middleware/requestId.js';
+import { createRequestLoggerMiddleware } from './middleware/requestLogger.js';
+import { createRequireAuth } from './middleware/requireAuth.js';
+import { createResolveBusiness } from './middleware/resolveBusiness.js';
+import { createBusinessesRouter } from './routes/businesses.js';
+import { createHealthRouter } from './routes/health.js';
+import { createMeRouter } from './routes/me.js';
+import type { DbPoolLike } from './services/auditLog.js';
+
+export interface CreateAppDeps {
+  env: ApiEnv;
+  logger?: Logger;
+  checkDb?: () => Promise<DbStatus>;
+  pool?: DbPoolLike;
+  verifyAuthToken?: VerifyAuthTokenFn;
+  registerExtraRoutes?: (app: Express) => void;
+}
+
+export function createApp(deps: CreateAppDeps): Express {
+  const { env } = deps;
+  const logger = deps.logger ?? createLogger(env);
+  const checkDb =
+    deps.checkDb ??
+    (async (): Promise<DbStatus> => ({
+      connected: false,
+      error: 'Database check not configured',
+    }));
+
+  const app = express();
+
+  // 1. Request ID middleware
+  app.use(requestIdMiddleware);
+
+  // 2. Structured request logger middleware
+  app.use(createRequestLoggerMiddleware(logger));
+
+  // 3. Security headers
+  app.use(helmet());
+
+  // 4. CORS allowlist
+  const corsOptions: CorsOptions = {
+    origin(origin, callback) {
+      if (!origin) {
+        callback(null, true);
+        return;
+      }
+      if (env.corsAllowedOrigins.includes(origin)) {
+        callback(null, true);
+        return;
+      }
+      callback(new AppError(403, 'FORBIDDEN', 'Origin not allowed by CORS policy'));
+    },
+  };
+  app.use(cors(corsOptions));
+
+  // 5. Rate limiter
+  app.use(
+    rateLimit({
+      windowMs: env.RATE_LIMIT_WINDOW_MS,
+      limit: env.RATE_LIMIT_MAX_REQUESTS,
+      standardHeaders: 'draft-7',
+      legacyHeaders: false,
+      handler(req, res) {
+        const payload: ApiError = {
+          error: {
+            code: 'RATE_LIMITED',
+            message: 'Too many requests, please try again later',
+            requestId: req.id,
+          },
+        };
+        res.status(429).json(payload);
+      },
+    }),
+  );
+
+  // 6. Webhook raw-body capture + JSON/URL-encoded body parsers
+  app.use(initWebhookRawBody);
+  app.use(express.json({ limit: '1mb', verify: rawBodyVerify }));
+  app.use(express.urlencoded({ extended: false, limit: '1mb', verify: rawBodyVerify }));
+
+  // 7. Routes
+  app.use(createHealthRouter({ appVersion: env.APP_VERSION, checkDb }));
+  if (deps.pool) {
+    const verifyAuthToken =
+      deps.verifyAuthToken ?? createSupabaseTokenVerifier(createSupabaseAdminClient(env));
+    const requireAuth = createRequireAuth(verifyAuthToken);
+    const resolveBusiness = createResolveBusiness(deps.pool);
+
+    app.use(createMeRouter({ pool: deps.pool, requireAuth }));
+    app.use(createBusinessesRouter({ pool: deps.pool, requireAuth, resolveBusiness }));
+  }
+  deps.registerExtraRoutes?.(app);
+
+  // 8. 404 Not Found handler (Express 5-safe)
+  app.use((req, res) => {
+    const payload: ApiError = {
+      error: {
+        code: 'NOT_FOUND',
+        message: 'Route not found',
+        requestId: req.id,
+      },
+    };
+    res.status(404).json(payload);
+  });
+
+  // 9. Central error handler
+  app.use(createErrorHandler(logger));
+
+  return app;
+}

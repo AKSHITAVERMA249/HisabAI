@@ -1,0 +1,337 @@
+import crypto from 'node:crypto';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import dotenv from 'dotenv';
+import type { Pool } from 'pg';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { parseEnv, type ApiEnv } from '../config/env.js';
+import { createDbPool } from '../db/pool.js';
+import { createSupabaseAdminClient } from '../lib/supabase.js';
+
+const currentDir = path.dirname(fileURLToPath(import.meta.url));
+dotenv.config({
+  path: path.resolve(currentDir, '../../.env'),
+  quiet: true,
+} as Parameters<typeof dotenv.config>[0]);
+
+const TEST_PASSWORD = 'HisabAI-Test-Password-2026!';
+
+interface TestUserFixture {
+  id: string;
+  email: string;
+  phone: string;
+  client: SupabaseClient;
+}
+
+async function createConfirmedUser(
+  env: ApiEnv,
+  supabaseAdmin: SupabaseClient,
+  email: string,
+  phone: string,
+): Promise<TestUserFixture> {
+  const { data: created, error: createError } = await supabaseAdmin.auth.admin.createUser({
+    email,
+    password: TEST_PASSWORD,
+    email_confirm: true,
+  });
+  if (createError || !created.user) {
+    throw new Error(`Failed creating test auth user: ${createError?.message ?? 'unknown'}`);
+  }
+
+  const userClient = createClient(env.SUPABASE_URL, env.SUPABASE_ANON_KEY, {
+    auth: {
+      autoRefreshToken: false,
+      persistSession: false,
+      detectSessionInUrl: false,
+    },
+  });
+
+  const { error: signInError } = await userClient.auth.signInWithPassword({
+    email,
+    password: TEST_PASSWORD,
+  });
+  if (signInError) {
+    throw new Error(`Failed signing in test user: ${signInError.message}`);
+  }
+
+  return {
+    id: created.user.id,
+    email,
+    phone,
+    client: userClient,
+  };
+}
+
+describe('PostgreSQL RLS & append-only audit_logs integration', () => {
+  let env: ApiEnv;
+  let pool: Pool;
+  let supabaseAdmin: SupabaseClient;
+  let anonClient: SupabaseClient;
+
+  let userA: TestUserFixture;
+  let userB: TestUserFixture;
+  let userCStaff: TestUserFixture;
+  let userDManager: TestUserFixture;
+
+  let businessAId: string;
+  let businessBId: string;
+  let auditAId: string;
+  let auditBId: string;
+
+  const runSuffix = crypto.randomBytes(4).toString('hex');
+  const phonePrefix = `+9191${Math.floor(10000000 + Math.random() * 89999999)}`;
+
+  beforeAll(async () => {
+    env = parseEnv({
+      ...process.env,
+      LOG_LEVEL: 'silent',
+    });
+
+    pool = createDbPool(env);
+    supabaseAdmin = createSupabaseAdminClient(env);
+    anonClient = createClient(env.SUPABASE_URL, env.SUPABASE_ANON_KEY, {
+      auth: {
+        autoRefreshToken: false,
+        persistSession: false,
+        detectSessionInUrl: false,
+      },
+    });
+
+    const baseNum = BigInt(phonePrefix.slice(1));
+    userA = await createConfirmedUser(
+      env,
+      supabaseAdmin,
+      `rls-owner-a-${runSuffix}@hisabai.test`,
+      `+${(baseNum + 1n).toString()}`,
+    );
+    userB = await createConfirmedUser(
+      env,
+      supabaseAdmin,
+      `rls-owner-b-${runSuffix}@hisabai.test`,
+      `+${(baseNum + 2n).toString()}`,
+    );
+    userCStaff = await createConfirmedUser(
+      env,
+      supabaseAdmin,
+      `rls-staff-a-${runSuffix}@hisabai.test`,
+      `+${(baseNum + 3n).toString()}`,
+    );
+    userDManager = await createConfirmedUser(
+      env,
+      supabaseAdmin,
+      `rls-mgr-a-${runSuffix}@hisabai.test`,
+      `+${(baseNum + 4n).toString()}`,
+    );
+
+    businessAId = crypto.randomUUID();
+    businessBId = crypto.randomUUID();
+    auditAId = crypto.randomUUID();
+    auditBId = crypto.randomUUID();
+
+    await pool.query(
+      `INSERT INTO public.users_profile (id, phone_e164, name, language)
+       VALUES
+         ($1, $2, 'Owner A', 'hinglish'),
+         ($3, $4, 'Owner B', 'hinglish'),
+         ($5, $6, 'Staff C', 'hinglish'),
+         ($7, $8, 'Manager D', 'hinglish')`,
+      [
+        userA.id,
+        userA.phone,
+        userB.id,
+        userB.phone,
+        userCStaff.id,
+        userCStaff.phone,
+        userDManager.id,
+        userDManager.phone,
+      ],
+    );
+
+    await pool.query(
+      `INSERT INTO public.businesses (id, name, business_type, status)
+       VALUES
+         ($1, 'Business A Kirana', 'shopkeeper', 'trial'),
+         ($2, 'Business B Dairy', 'dairy', 'active')`,
+      [businessAId, businessBId],
+    );
+
+    await pool.query(
+      `INSERT INTO public.business_members (business_id, user_id, role, status)
+       VALUES
+         ($1, $2, 'owner', 'active'),
+         ($1, $3, 'staff', 'active'),
+         ($1, $4, 'manager', 'active'),
+         ($5, $6, 'owner', 'active')`,
+      [businessAId, userA.id, userCStaff.id, userDManager.id, businessBId, userB.id],
+    );
+
+    await pool.query(
+      `INSERT INTO public.audit_logs (id, business_id, actor_id, action, resource_type, resource_id, metadata)
+       VALUES
+         ($1, $2, $3, 'business.created', 'business', $4, '{"seed":"A"}'::jsonb),
+         ($5, $6, $7, 'business.created', 'business', $8, '{"seed":"B"}'::jsonb)`,
+      [auditAId, businessAId, userA.id, businessAId, auditBId, businessBId, userB.id, businessBId],
+    );
+  });
+
+  afterAll(async () => {
+    if (pool) {
+      await pool.end();
+    }
+  });
+
+  it('prevents user A from reading user B profile, business, members, or audit logs', async () => {
+    const bizRes = await userA.client
+      .from('businesses')
+      .select('id, name')
+      .in('id', [businessAId, businessBId]);
+    expect(bizRes.error).toBeNull();
+    expect(bizRes.data?.map((r) => r.id)).toEqual([businessAId]);
+
+    const membersRes = await userA.client
+      .from('business_members')
+      .select('business_id, user_id, role')
+      .in('business_id', [businessAId, businessBId]);
+    expect(membersRes.error).toBeNull();
+    expect(membersRes.data?.every((r) => r.business_id === businessAId)).toBe(true);
+    expect(membersRes.data?.length).toBe(3);
+
+    const auditRes = await userA.client
+      .from('audit_logs')
+      .select('id, business_id')
+      .in('id', [auditAId, auditBId]);
+    expect(auditRes.error).toBeNull();
+    expect(auditRes.data?.map((r) => r.id)).toEqual([auditAId]);
+
+    const profileRes = await userA.client
+      .from('users_profile')
+      .select('id, name')
+      .in('id', [userA.id, userB.id]);
+    expect(profileRes.error).toBeNull();
+    expect(profileRes.data?.map((r) => r.id)).toEqual([userA.id]);
+  });
+
+  it('allows owner and manager to read audit_logs, while staff cannot read audit_logs', async () => {
+    const staffBiz = await userCStaff.client.from('businesses').select('id').eq('id', businessAId);
+    expect(staffBiz.error).toBeNull();
+    expect(staffBiz.data?.length).toBe(1);
+
+    const staffAudit = await userCStaff.client
+      .from('audit_logs')
+      .select('id')
+      .eq('business_id', businessAId);
+    expect(staffAudit.error).toBeNull();
+    expect(staffAudit.data).toEqual([]);
+
+    const managerAudit = await userDManager.client
+      .from('audit_logs')
+      .select('id')
+      .eq('business_id', businessAId);
+    expect(managerAudit.error).toBeNull();
+    expect(managerAudit.data?.map((r) => r.id)).toEqual([auditAId]);
+  });
+
+  it('denies anon all reads across all four tables and blocks helper RPC calls', async () => {
+    for (const table of ['users_profile', 'businesses', 'business_members', 'audit_logs']) {
+      const res = await anonClient.from(table).select('*');
+      expect(res.data).toBeNull();
+      expect(res.error).not.toBeNull();
+    }
+
+    const rpcMember = await anonClient.rpc('is_business_member', {
+      p_business_id: businessAId,
+    });
+    expect(rpcMember.error).not.toBeNull();
+
+    const rpcRole = await anonClient.rpc('business_role', {
+      p_business_id: businessAId,
+    });
+    expect(rpcRole.error).not.toBeNull();
+  });
+
+  it('blocks client INSERT/UPDATE/DELETE on businesses, business_members, and audit_logs, and allows only own users_profile UPDATE', async () => {
+    const bizInsert = await userA.client
+      .from('businesses')
+      .insert({ name: 'Rogue', business_type: 'shopkeeper' });
+    expect(bizInsert.error).not.toBeNull();
+
+    const memberInsert = await userA.client.from('business_members').insert({
+      business_id: businessAId,
+      user_id: userB.id,
+      role: 'owner',
+    });
+    expect(memberInsert.error).not.toBeNull();
+
+    const auditInsert = await userA.client.from('audit_logs').insert({
+      business_id: businessAId,
+      actor_id: userA.id,
+      action: 'forged',
+      resource_type: 'business',
+      resource_id: businessAId,
+    });
+    expect(auditInsert.error).not.toBeNull();
+
+    const ownProfileUpdate = await userA.client
+      .from('users_profile')
+      .update({ name: 'Owner A Updated' })
+      .eq('id', userA.id)
+      .select('id, name');
+    expect(ownProfileUpdate.error).toBeNull();
+    expect(ownProfileUpdate.data?.[0]?.name).toBe('Owner A Updated');
+
+    const foreignProfileUpdate = await userA.client
+      .from('users_profile')
+      .update({ name: 'Hacked B' })
+      .eq('id', userB.id)
+      .select('id');
+    expect(foreignProfileUpdate.error).toBeNull();
+    expect(foreignProfileUpdate.data).toEqual([]);
+  });
+
+  it('enforces append-only audit_logs by failing UPDATE and DELETE even via privileged DB role', async () => {
+    await expect(
+      pool.query(`UPDATE public.audit_logs SET action = 'tampered' WHERE id = $1`, [auditAId]),
+    ).rejects.toThrow(/append-only/i);
+
+    await expect(
+      pool.query(`DELETE FROM public.audit_logs WHERE id = $1`, [auditAId]),
+    ).rejects.toThrow(/append-only/i);
+  });
+
+  it('evaluates is_business_member and business_role SQL helpers accurately for authenticated claims', async () => {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('SET LOCAL ROLE authenticated');
+      await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [
+        JSON.stringify({ sub: userCStaff.id, role: 'authenticated' }),
+      ]);
+
+      const helperRes = await client.query<{
+        member_a: boolean;
+        member_b: boolean;
+        role_a: string | null;
+        role_b: string | null;
+      }>(
+        `SELECT
+           public.is_business_member($1) AS member_a,
+           public.is_business_member($2) AS member_b,
+           public.business_role($1)::text AS role_a,
+           public.business_role($2)::text AS role_b`,
+        [businessAId, businessBId],
+      );
+
+      expect(helperRes.rows[0]).toEqual({
+        member_a: true,
+        member_b: false,
+        role_a: 'staff',
+        role_b: null,
+      });
+
+      await client.query('ROLLBACK');
+    } finally {
+      client.release();
+    }
+  });
+});
