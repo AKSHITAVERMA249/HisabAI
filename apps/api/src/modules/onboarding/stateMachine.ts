@@ -54,7 +54,10 @@ function promptForState(
     case 'ASK_FIRST_ENTRY':
       return {
         type: 'text',
-        body: ONBOARDING_MESSAGES.askFirstEntry(collected.shop_name ?? 'Aapki dukaan'),
+        body: ONBOARDING_MESSAGES.askFirstEntry(
+          collected.shop_name ?? 'Aapki dukaan',
+          collected.business_type,
+        ),
       };
     case 'COMPLETED':
       return {
@@ -228,7 +231,10 @@ export function transitionOnboarding(
     return {
       reply: {
         type: 'text',
-        body: ONBOARDING_MESSAGES.askFirstEntry(updatedCollected.shop_name ?? 'Aapki dukaan'),
+        body: ONBOARDING_MESSAGES.askFirstEntry(
+          updatedCollected.shop_name ?? 'Aapki dukaan',
+          updatedCollected.business_type,
+        ),
       },
       nextState: 'ASK_FIRST_ENTRY',
       collected: updatedCollected,

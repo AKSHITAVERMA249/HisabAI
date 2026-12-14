@@ -1,4 +1,10 @@
-import { parseDecimalToPaise, type CustomerWithBalance, type DailySummary } from '@hisabai/shared';
+import {
+  parseDecimalToPaise,
+  type CustomerWithBalance,
+  type DailySummary,
+  type DairyDailySummary,
+  type MilkSession,
+} from '@hisabai/shared';
 import type { CustomerStatementResult } from '../khata/ledgerService.js';
 
 const IN_FORMATTER = new Intl.NumberFormat('en-IN');
@@ -241,6 +247,64 @@ export const WHATSAPP_MESSAGES = {
   customerOptedOut(businessNames: string[]): string {
     const scope = businessNames.length > 0 ? ` (${businessNames.join(', ')})` : '';
     return `Aapka WhatsApp reminder opt-out save kar liya gaya hai${scope}. Ab aapko payment reminders nahi aayenge.`;
+  },
+
+  dairyOnlyFeature(): string {
+    return 'Maaf kijiye, yeh doodh / dairy suvidha sirf Dairy business ke liye uplabdh hai.';
+  },
+
+  milkRateNotConfigured(): string {
+    return 'Aaj ke liye doodh ka rate set nahi hai. Pehle dashboard par dairy rate set karein.';
+  },
+
+  confirmMilkRecords(params: {
+    businessName: string;
+    recordDate: string;
+    items: Array<{
+      customerName: string;
+      session: MilkSession;
+      quantityLitres: string;
+      rate: string;
+      totalAmount: string;
+    }>;
+  }): string {
+    const lines = params.items.map((item) => {
+      const sessionLabel = item.session === 'morning' ? 'Subah' : 'Shaam';
+      return `- ${item.customerName} (${sessionLabel}): ${item.quantityLitres} L x ${formatInrAmount(item.rate)} = ${formatInrAmount(item.totalAmount)}`;
+    });
+    return [`*${params.businessName}* (${params.recordDate}) — Doodh Entry likhun?`, ...lines].join(
+      '\n',
+    );
+  },
+
+  milkRecordsSaved(
+    items: Array<{
+      customerName: string;
+      session: MilkSession;
+      quantityLitres: string;
+      totalAmount: string;
+    }>,
+  ): string {
+    if (items.length === 1 && items[0]) {
+      const item = items[0];
+      const sessionLabel = item.session === 'morning' ? 'subah' : 'shaam';
+      return `Done! ${item.customerName} ka ${sessionLabel} ${item.quantityLitres} L doodh (${formatInrAmount(item.totalAmount)}) save ho gaya.`;
+    }
+    const lines = items.map((item) => {
+      const sessionLabel = item.session === 'morning' ? 'subah' : 'shaam';
+      return `- ${item.customerName} (${sessionLabel}): ${item.quantityLitres} L = ${formatInrAmount(item.totalAmount)}`;
+    });
+    return [`Done! ${items.length} doodh entries save ho gayi:`, ...lines].join('\n');
+  },
+
+  milkDailySummary(businessName: string, summary: DairyDailySummary): string {
+    return [
+      `*${businessName}* — Doodh Collection (${summary.date})`,
+      `Subah (Morning): ${summary.morning_litres} L (${formatInrAmount(summary.morning_amount)})`,
+      `Shaam (Evening): ${summary.evening_litres} L (${formatInrAmount(summary.evening_amount)})`,
+      `Kul Doodh: ${summary.total_litres} L (${formatInrAmount(summary.total_amount)})`,
+      `Customers: ${summary.customer_count} | Entries: ${summary.record_count}`,
+    ].join('\n');
   },
 
   lowConfidenceClarification(): string {

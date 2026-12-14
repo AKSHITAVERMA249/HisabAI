@@ -14,7 +14,10 @@ export const ONBOARDING_MESSAGES = {
   invalidShopName: 'Kripya dukaan ka sahi naam likhein (1 se 80 aksharon ke beech).',
   askBusinessType: 'Aapka business kis type ka hai? Neeche se chunein:',
   invalidBusinessType: 'Kripya "Kirana" ya "Dairy" mein se ek chunein:',
-  askFirstEntry(shopName: string): string {
+  askFirstEntry(shopName: string, businessType?: 'shopkeeper' | 'dairy'): string {
+    if (businessType === 'dairy') {
+      return `Badhiya! "${shopName}" save ho gaya. Kya aap apna pehla doodh hisab likhna chahenge? (Jaise: "Ramesh ka subah 10 litre doodh likh do") Ya "skip" / "baad mein" likhein.`;
+    }
     return `Badhiya! "${shopName}" save ho gaya. Kya aap apna pehla udhaar likhna chahenge? (Jaise: "Ramesh 500 udhaar") Ya "skip" / "baad mein" likhein.`;
   },
   completion(shopName: string, magicLinkUrl: string): string {

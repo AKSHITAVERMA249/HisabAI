@@ -15,6 +15,7 @@ import { initWebhookRawBody, rawBodyVerify } from './middleware/rawBody.js';
 import { requestIdMiddleware } from './middleware/requestId.js';
 import { createRequestLoggerMiddleware } from './middleware/requestLogger.js';
 import { createRequireAuth } from './middleware/requireAuth.js';
+import { requireBusinessType } from './middleware/requireBusinessType.js';
 import { createRequireInternalToken } from './middleware/requireInternalToken.js';
 import { createRequirePlatformAdmin } from './middleware/requirePlatformAdmin.js';
 import { createResolveBusiness } from './middleware/resolveBusiness.js';
@@ -22,6 +23,7 @@ import { createAdminService } from './modules/admin/adminService.js';
 import { createAILogService } from './modules/ai/aiLogService.js';
 import { createGeminiProvider } from './modules/ai/geminiProvider.js';
 import type { AIProvider } from './modules/ai/types.js';
+import { createDairyService } from './modules/dairy/dairyService.js';
 import { createCustomerService } from './modules/khata/customerService.js';
 import { createLedgerService } from './modules/khata/ledgerService.js';
 import { createOnboardingService } from './modules/onboarding/service.js';
@@ -39,6 +41,7 @@ import { createAdminRouter } from './routes/admin.js';
 import { createAuthRouter } from './routes/auth.js';
 import { createBusinessesRouter } from './routes/businesses.js';
 import { createCustomersRouter } from './routes/customers.js';
+import { createDairyRouter } from './routes/dairy.js';
 import { createHealthRouter } from './routes/health.js';
 import { createLedgerRouter, createReportsRouter } from './routes/ledger.js';
 import { createMeRouter } from './routes/me.js';
@@ -178,6 +181,11 @@ export function createApp(deps: CreateAppDeps): Express {
       logger,
       now: deps.now,
     });
+    const dairyService = createDairyService({
+      pool: deps.pool,
+      ledgerService,
+      now: deps.now,
+    });
     const aiLogService = createAILogService(deps.pool, logger);
     const aiProvider = deps.aiProvider ?? createGeminiProvider({ env, aiLogService, logger });
     const mediaClient = deps.mediaClient ?? createWhatsAppMediaClient({ env });
@@ -188,6 +196,7 @@ export function createApp(deps: CreateAppDeps): Express {
       customerService,
       ledgerService,
       reminderService,
+      dairyService,
       aiProvider,
       mediaClient,
       aiConfidenceThreshold: env.AI_CONFIDENCE_THRESHOLD,
@@ -234,6 +243,13 @@ export function createApp(deps: CreateAppDeps): Express {
       requireAuth,
       resolveBusiness,
       createPaymentsRouter({ paymentService }),
+    );
+    app.use(
+      '/api/dairy',
+      requireAuth,
+      resolveBusiness,
+      requireBusinessType('dairy'),
+      createDairyRouter({ dairyService }),
     );
     app.use(
       '/api/internal/reminders',

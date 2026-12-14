@@ -457,6 +457,7 @@ export function createLedgerService(deps: LedgerServiceDeps) {
         amount: string | number;
         reason: string;
         idempotencyKey: string;
+        client?: PoolClient;
       },
     ): Promise<TransactionWriteResult> {
       if (ctx.role !== 'owner' && ctx.role !== 'manager') {
@@ -479,6 +480,7 @@ export function createLedgerService(deps: LedgerServiceDeps) {
         description: reason,
         idempotencyKey: input.idempotencyKey,
         auditAction: 'ledger.adjusted',
+        client: input.client,
       });
     },
 
@@ -488,16 +490,20 @@ export function createLedgerService(deps: LedgerServiceDeps) {
         transactionId: string;
         idempotencyKey: string;
         reason?: string;
+        client?: PoolClient;
       },
     ): Promise<TransactionWriteResult> {
       if (ctx.role !== 'owner' && ctx.role !== 'manager') {
         throw new AppError(403, 'FORBIDDEN', 'Only owner or manager can reverse transactions');
       }
 
-      const client = await pool.connect();
+      const ownsTransaction = !input.client;
+      const client = input.client ?? (await pool.connect());
 
       try {
-        await client.query('BEGIN');
+        if (ownsTransaction) {
+          await client.query('BEGIN');
+        }
 
         const existingIdempotent = await client.query<TransactionRecord>(
           `SELECT
@@ -524,7 +530,9 @@ export function createLedgerService(deps: LedgerServiceDeps) {
             ctx.businessId,
             existingIdempotent.rows[0],
           );
-          await client.query('COMMIT');
+          if (ownsTransaction) {
+            await client.query('COMMIT');
+          }
           return existingResult;
         }
 
@@ -684,7 +692,9 @@ export function createLedgerService(deps: LedgerServiceDeps) {
           ? await computeCustomerBalance(client, ctx.businessId, target.customer_id)
           : null;
 
-        await client.query('COMMIT');
+        if (ownsTransaction) {
+          await client.query('COMMIT');
+        }
 
         return {
           transaction: reversalTx,
@@ -693,17 +703,21 @@ export function createLedgerService(deps: LedgerServiceDeps) {
           deduplicated: false,
         };
       } catch (error) {
-        try {
-          await client.query('ROLLBACK');
-        } catch {
-          // ignore rollback error
+        if (ownsTransaction) {
+          try {
+            await client.query('ROLLBACK');
+          } catch {
+            // ignore rollback error
+          }
         }
         if (isPgUniqueViolation(error)) {
           throw new AppError(409, 'CONFLICT', 'Transaction has already been reversed');
         }
         throw error;
       } finally {
-        client.release();
+        if (ownsTransaction) {
+          client.release();
+        }
       }
     },
 

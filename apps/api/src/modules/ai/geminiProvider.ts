@@ -55,6 +55,8 @@ const GEMINI_INTENT_RESPONSE_SCHEMA = {
         'get_daily_summary',
         'send_reminder',
         'switch_business',
+        'add_milk_record',
+        'get_milk_summary',
         'unknown',
       ],
     },
@@ -63,6 +65,26 @@ const GEMINI_INTENT_RESPONSE_SCHEMA = {
     phone: { type: 'STRING', nullable: true },
     business_name: { type: 'STRING', nullable: true },
     amount: { type: 'NUMBER', nullable: true },
+    quantity_litres: { type: 'NUMBER', nullable: true },
+    session: { type: 'STRING', enum: ['morning', 'evening'], nullable: true },
+    fat: { type: 'NUMBER', nullable: true },
+    snf: { type: 'NUMBER', nullable: true },
+    record_date: { type: 'STRING', nullable: true },
+    entries: {
+      type: 'ARRAY',
+      nullable: true,
+      items: {
+        type: 'OBJECT',
+        properties: {
+          customer_name: { type: 'STRING', nullable: true },
+          quantity_litres: { type: 'NUMBER', nullable: true },
+          session: { type: 'STRING', enum: ['morning', 'evening'], nullable: true },
+          fat: { type: 'NUMBER', nullable: true },
+          snf: { type: 'NUMBER', nullable: true },
+          record_date: { type: 'STRING', nullable: true },
+        },
+      },
+    },
     transaction_type: { type: 'STRING', enum: ['CREDIT', 'SALE', 'ADJUSTMENT'], nullable: true },
     currency: { type: 'STRING', nullable: true },
     description: { type: 'STRING', nullable: true },
@@ -99,6 +121,9 @@ function stripNullOptionalFields(raw: unknown): unknown {
   }
   if (cleaned['missing_fields'] === null) {
     delete cleaned['missing_fields'];
+  }
+  if (cleaned['entries'] === null) {
+    delete cleaned['entries'];
   }
 
   return cleaned;

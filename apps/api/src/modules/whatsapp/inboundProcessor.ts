@@ -1,11 +1,15 @@
 import {
   CustomerPhoneSchema,
+  FatSnfPercentSchema,
+  IsoDateOnlySchema,
+  MilkQuantitySchema,
   PositiveMoneyAmountSchema,
   parseDecimalToPaise,
   type BusinessRole,
   type BusinessStatus,
   type BusinessType,
   type IntentResult,
+  type MilkSession,
   type WhatsAppInboundMessage,
   type WhatsAppWebhookPayload,
 } from '@hisabai/shared';
@@ -15,8 +19,10 @@ import type { DbPoolLike } from '../../services/auditLog.js';
 import { runWithAIBusinessContext } from '../ai/aiLogService.js';
 import { normalizeDevanagariDigits } from '../ai/hindiNumbers.js';
 import type { AIProvider } from '../ai/types.js';
+import type { createDairyService } from '../dairy/dairyService.js';
 import type { createCustomerService } from '../khata/customerService.js';
 import type { createLedgerService } from '../khata/ledgerService.js';
+import { getIstDateString } from '../khata/normalize.js';
 import type { createOnboardingService } from '../onboarding/service.js';
 import type { createReminderService } from '../reminders/reminderService.js';
 import { formatInrAmount, WHATSAPP_MESSAGES } from './formatter.js';
@@ -73,6 +79,25 @@ const PendingConfirmSendReminderSchema = z.object({
   idempotency_key: z.string(),
 });
 
+const PendingConfirmMilkSchema = z.object({
+  kind: z.literal('confirm_milk'),
+  business_id: z.string().uuid(),
+  record_date: z.string(),
+  entries: z.array(
+    z.object({
+      customer_id: z.string().uuid(),
+      customer_name: z.string(),
+      session: z.enum(['morning', 'evening']),
+      quantity_litres: z.string(),
+      fat: z.string().nullable().optional(),
+      snf: z.string().nullable().optional(),
+      rate: z.string(),
+      total_amount: z.string(),
+      idempotency_key: z.string(),
+    }),
+  ),
+});
+
 const PendingSelectCustomerSchema = z.object({
   kind: z.literal('select_customer'),
   next_kind: z.enum(['tx', 'history', 'update', 'reminder']),
@@ -97,6 +122,7 @@ const PendingActionSchema = z.discriminatedUnion('kind', [
   PendingConfirmAddCustomerSchema,
   PendingConfirmUpdateCustomerSchema,
   PendingConfirmSendReminderSchema,
+  PendingConfirmMilkSchema,
   PendingSelectCustomerSchema,
 ]);
 
@@ -125,6 +151,7 @@ export interface InboundProcessorDeps {
   customerService: ReturnType<typeof createCustomerService>;
   ledgerService: ReturnType<typeof createLedgerService>;
   reminderService?: ReturnType<typeof createReminderService>;
+  dairyService?: ReturnType<typeof createDairyService>;
   aiProvider: AIProvider;
   mediaClient?: WhatsAppMediaClient;
   aiConfidenceThreshold?: number;
@@ -241,6 +268,7 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
     customerService,
     ledgerService,
     reminderService,
+    dairyService,
     aiProvider,
     mediaClient,
     logger,
@@ -517,6 +545,46 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
       };
     }
 
+    if (pending.kind === 'confirm_milk') {
+      if (!dairyService) {
+        return {
+          businessId: verified.business_id,
+          replyText: WHATSAPP_MESSAGES.dairyOnlyFeature(),
+        };
+      }
+
+      const savedItems: Array<{
+        customerName: string;
+        session: MilkSession;
+        quantityLitres: string;
+        totalAmount: string;
+      }> = [];
+
+      for (const entry of pending.entries) {
+        const res = await dairyService.recordMilk(ctx, {
+          customerId: entry.customer_id,
+          recordDate: pending.record_date,
+          session: entry.session,
+          quantityLitres: entry.quantity_litres,
+          fat: entry.fat ?? null,
+          snf: entry.snf ?? null,
+          rate: entry.rate,
+          idempotencyKey: entry.idempotency_key,
+        });
+        savedItems.push({
+          customerName: res.record.customer_name ?? entry.customer_name,
+          session: res.record.session,
+          quantityLitres: res.record.quantity_litres,
+          totalAmount: res.record.total_amount,
+        });
+      }
+
+      return {
+        businessId: verified.business_id,
+        replyText: WHATSAPP_MESSAGES.milkRecordsSaved(savedItems),
+      };
+    }
+
     throw new Error('Invalid pending action kind');
   }
 
@@ -700,6 +768,177 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
           sectionTitle: 'Matching Customers',
           rows: candidates.map((c) => ({ id: `cust:${c.id}`, title: c.name })),
         });
+        return;
+      }
+
+      case 'get_milk_summary': {
+        if (activeBusiness.business_type !== 'dairy' || !dairyService) {
+          await whatsappClient.sendText(senderPhone, WHATSAPP_MESSAGES.dairyOnlyFeature());
+          return;
+        }
+        const parsedDate = intentResult.date
+          ? IsoDateOnlySchema.safeParse(intentResult.date)
+          : null;
+        const targetDate = parsedDate?.success ? parsedDate.data : getIstDateString(now);
+        const summary = await dairyService.getDailyCollection(
+          activeBusiness.business_id,
+          targetDate,
+        );
+        await whatsappClient.sendText(
+          senderPhone,
+          WHATSAPP_MESSAGES.milkDailySummary(activeBusiness.business_name, summary),
+        );
+        return;
+      }
+
+      case 'add_milk_record': {
+        if (activeBusiness.business_type !== 'dairy' || !dairyService) {
+          await whatsappClient.sendText(senderPhone, WHATSAPP_MESSAGES.dairyOnlyFeature());
+          return;
+        }
+
+        const rawItems =
+          intentResult.entries && intentResult.entries.length > 0
+            ? intentResult.entries
+            : [
+                {
+                  customer_name: intentResult.customer_name,
+                  quantity_litres: intentResult.quantity_litres,
+                  session: intentResult.session,
+                  fat: intentResult.fat,
+                  snf: intentResult.snf,
+                  record_date: intentResult.record_date,
+                },
+              ];
+
+        const firstDateCandidate = rawItems.find((i) => i.record_date)?.record_date;
+        const parsedDate = firstDateCandidate
+          ? IsoDateOnlySchema.safeParse(firstDateCandidate)
+          : null;
+        const recordDate = parsedDate?.success ? parsedDate.data : getIstDateString(now);
+
+        const resolvedEntries: Array<{
+          customer_id: string;
+          customer_name: string;
+          session: MilkSession;
+          quantity_litres: string;
+          fat: string | null;
+          snf: string | null;
+          rate: string;
+          total_amount: string;
+          idempotency_key: string;
+        }> = [];
+
+        for (let idx = 0; idx < rawItems.length; idx += 1) {
+          const item = rawItems[idx]!;
+          const cName = item.customer_name?.trim();
+          if (!cName) {
+            await whatsappClient.sendText(
+              senderPhone,
+              intentResult.clarification_question ?? 'Kis customer ka doodh likhna hai?',
+            );
+            return;
+          }
+
+          if (item.session !== 'morning' && item.session !== 'evening') {
+            await whatsappClient.sendText(
+              senderPhone,
+              intentResult.clarification_question ??
+                `${cName} ka subah ya shaam ka doodh likhna hai?`,
+            );
+            return;
+          }
+
+          const qtyRaw =
+            typeof item.quantity_litres === 'string'
+              ? normalizeDevanagariDigits(item.quantity_litres)
+              : item.quantity_litres;
+          const parsedQty = MilkQuantitySchema.safeParse(qtyRaw);
+          if (!parsedQty.success) {
+            await whatsappClient.sendText(
+              senderPhone,
+              intentResult.clarification_question ?? `${cName} ke kitne litre doodh likhna hai?`,
+            );
+            return;
+          }
+
+          const fatParsed =
+            item.fat !== null && item.fat !== undefined
+              ? FatSnfPercentSchema.safeParse(item.fat)
+              : null;
+          const snfParsed =
+            item.snf !== null && item.snf !== undefined
+              ? FatSnfPercentSchema.safeParse(item.snf)
+              : null;
+
+          const matches = await customerService.search(activeBusiness.business_id, { q: cName });
+          if (matches.length === 0) {
+            await whatsappClient.sendText(senderPhone, WHATSAPP_MESSAGES.customerNotFound(cName));
+            return;
+          }
+          if (matches.length > 1) {
+            await whatsappClient.sendText(
+              senderPhone,
+              `"${cName}" naam ke ${matches.length} customers hain (${matches.map((m) => m.name).join(', ')}). Kripya poora naam likhein.`,
+            );
+            return;
+          }
+
+          const matchedCustomer = matches[0]!;
+          let preview: { rate: string; totalAmount: string };
+          try {
+            preview = await dairyService.previewRateAndTotal({
+              businessId: activeBusiness.business_id,
+              recordDate,
+              quantityLitres: parsedQty.data,
+              fat: fatParsed?.success ? fatParsed.data : null,
+              snf: snfParsed?.success ? snfParsed.data : null,
+            });
+          } catch {
+            await whatsappClient.sendText(senderPhone, WHATSAPP_MESSAGES.milkRateNotConfigured());
+            return;
+          }
+
+          resolvedEntries.push({
+            customer_id: matchedCustomer.id,
+            customer_name: matchedCustomer.name,
+            session: item.session,
+            quantity_litres: parsedQty.data,
+            fat: fatParsed?.success ? fatParsed.data : null,
+            snf: snfParsed?.success ? snfParsed.data : null,
+            rate: preview.rate,
+            total_amount: preview.totalAmount,
+            idempotency_key: `${idempotencyKey}:${idx}`,
+          });
+        }
+
+        await upsertConversationState(
+          senderPhone,
+          activeBusiness.business_id,
+          {
+            kind: 'confirm_milk',
+            business_id: activeBusiness.business_id,
+            record_date: recordDate,
+            entries: resolvedEntries,
+          },
+          new Date(now.getTime() + PENDING_ACTION_TTL_MS),
+        );
+
+        await sendConfirmWithOptionalTranscript(
+          senderPhone,
+          WHATSAPP_MESSAGES.confirmMilkRecords({
+            businessName: activeBusiness.business_name,
+            recordDate,
+            items: resolvedEntries.map((e) => ({
+              customerName: e.customer_name,
+              session: e.session,
+              quantityLitres: e.quantity_litres,
+              rate: e.rate,
+              totalAmount: e.total_amount,
+            })),
+          }),
+          voiceTranscript,
+        );
         return;
       }
 
