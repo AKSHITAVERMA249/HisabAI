@@ -366,6 +366,42 @@ describe('PostgreSQL RLS & append-only audit_logs integration', () => {
       expect(authRead.data).toBeNull();
       expect(authRead.error).not.toBeNull();
     }
+
+    // ai_processing_logs: owner/manager can read own business logs; staff, cross-tenant, and anon denied
+    const aiLogAId = crypto.randomUUID();
+    const aiLogBId = crypto.randomUUID();
+    await pool.query(
+      `INSERT INTO public.ai_processing_logs (id, business_id, intent, model, input_tokens, output_tokens, status, latency_ms)
+       VALUES
+         ($1, $2, 'add_transaction', 'gemini-2.5-flash', 100, 30, 'success', 120),
+         ($3, $4, 'check_balance', 'gemini-2.5-flash', 80, 20, 'success', 90)`,
+      [aiLogAId, businessAId, aiLogBId, businessBId],
+    );
+
+    const ownerAiLogs = await userA.client
+      .from('ai_processing_logs')
+      .select('id, business_id')
+      .in('id', [aiLogAId, aiLogBId]);
+    expect(ownerAiLogs.error).toBeNull();
+    expect(ownerAiLogs.data?.map((r) => r.id)).toEqual([aiLogAId]);
+
+    const managerAiLogs = await userDManager.client
+      .from('ai_processing_logs')
+      .select('id')
+      .eq('id', aiLogAId);
+    expect(managerAiLogs.error).toBeNull();
+    expect(managerAiLogs.data?.map((r) => r.id)).toEqual([aiLogAId]);
+
+    const staffAiLogs = await userCStaff.client
+      .from('ai_processing_logs')
+      .select('id')
+      .eq('id', aiLogAId);
+    expect(staffAiLogs.error).toBeNull();
+    expect(staffAiLogs.data).toEqual([]);
+
+    const anonAiLogs = await anonClient.from('ai_processing_logs').select('*');
+    expect(anonAiLogs.data).toBeNull();
+    expect(anonAiLogs.error).not.toBeNull();
   });
 
   it('blocks client INSERT/UPDATE/DELETE on businesses, business_members, and audit_logs, and allows only own users_profile UPDATE', async () => {

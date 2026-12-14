@@ -6,17 +6,21 @@ import dotenv from 'dotenv';
 import type { Pool } from 'pg';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type { IntentResult } from '@hisabai/shared';
 import { createApp } from '../app.js';
 import { parseEnv, type ApiEnv } from '../config/env.js';
 import { checkDbConnection, createDbPool } from '../db/pool.js';
 import { createSupabaseAdminClient } from '../lib/supabase.js';
+import type { AIProvider } from '../modules/ai/types.js';
 import { createCustomerService } from '../modules/khata/customerService.js';
 import { createLedgerService } from '../modules/khata/ledgerService.js';
 import { createOnboardingService, phoneToInternalEmail } from '../modules/onboarding/service.js';
+import { parseWhatsAppCommand } from '../modules/whatsapp/commandRouter.js';
 import {
   createInboundWhatsAppProcessor,
   PENDING_ACTION_TTL_MS,
 } from '../modules/whatsapp/inboundProcessor.js';
+import type { WhatsAppMediaClient } from '../modules/whatsapp/mediaClient.js';
 import { computeMetaSignature } from '../modules/whatsapp/signature.js';
 import type {
   WhatsAppButton,
@@ -88,6 +92,67 @@ function buildWebhookBody(params: {
   });
 }
 
+function createTestAIProvider(): AIProvider {
+  return {
+    async extractIntent(input): Promise<IntentResult> {
+      const parsed = parseWhatsAppCommand(input.message);
+      switch (parsed.type) {
+        case 'CREDIT':
+          return {
+            intent: 'add_transaction',
+            customer_name: parsed.customerQuery,
+            amount: parsed.amount,
+            transaction_type: 'CREDIT',
+            currency: 'INR',
+            confidence: 0.95,
+            requires_confirmation: true,
+          };
+        case 'PAYMENT':
+          return {
+            intent: 'record_payment',
+            customer_name: parsed.customerQuery,
+            amount: parsed.amount,
+            currency: 'INR',
+            confidence: 0.95,
+            requires_confirmation: true,
+          };
+        case 'BALANCE':
+          return {
+            intent: 'check_balance',
+            customer_name: parsed.query,
+            confidence: 0.95,
+          };
+        case 'DAILY_SUMMARY':
+          return {
+            intent: 'get_daily_summary',
+            confidence: 0.95,
+          };
+        case 'SWITCH_BUSINESS':
+          return {
+            intent: 'switch_business',
+            confidence: 0.95,
+          };
+        default:
+          return {
+            intent: 'unknown',
+            confidence: 0.2,
+          };
+      }
+    },
+    async transcribe(): Promise<string> {
+      return 'hisab';
+    },
+  };
+}
+
+function createTestMediaClient(): WhatsAppMediaClient {
+  return {
+    async downloadMedia() {
+      return { buffer: Buffer.from('fake-ogg'), mimeType: 'audio/ogg' };
+    },
+  };
+}
+
 describe('WhatsApp Cloud API webhook & end-to-end flow integration', () => {
   let env: ApiEnv;
   let pool: Pool;
@@ -117,6 +182,8 @@ describe('WhatsApp Cloud API webhook & end-to-end flow integration', () => {
       env,
       pool,
       whatsappClient: recorder.client,
+      aiProvider: createTestAIProvider(),
+      mediaClient: createTestMediaClient(),
       checkDb: () => checkDbConnection(pool),
       onWebhookProcessorReady: (p) => {
         processorRef = p;
@@ -209,6 +276,8 @@ describe('WhatsApp Cloud API webhook & end-to-end flow integration', () => {
       env,
       pool,
       whatsappClient: recorder.client,
+      aiProvider: createTestAIProvider(),
+      mediaClient: createTestMediaClient(),
       now: () => fakeNow,
       onWebhookProcessorReady: (p) => {
         processorRef = p;
@@ -389,6 +458,8 @@ describe('WhatsApp Cloud API webhook & end-to-end flow integration', () => {
       env,
       pool,
       whatsappClient: recorder.client,
+      aiProvider: createTestAIProvider(),
+      mediaClient: createTestMediaClient(),
       onWebhookProcessorReady: (p) => {
         processorRef = p;
       },
@@ -506,6 +577,8 @@ describe('WhatsApp Cloud API webhook & end-to-end flow integration', () => {
       onboardingService,
       customerService,
       ledgerService,
+      aiProvider: createTestAIProvider(),
+      mediaClient: createTestMediaClient(),
     });
 
     await processor.processWebhookPayload({

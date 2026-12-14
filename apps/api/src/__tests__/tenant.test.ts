@@ -21,6 +21,7 @@ function createTestEnv(): ApiEnv {
     WHATSAPP_APP_SECRET: 'test-wa-app-secret',
     WHATSAPP_ACCESS_TOKEN: 'test-wa-access-token',
     WHATSAPP_PHONE_NUMBER_ID: '123456789012345',
+    GEMINI_API_KEY: 'test-gemini-api-key',
   });
 }
 
