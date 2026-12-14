@@ -2,6 +2,7 @@ import type { ErrorRequestHandler } from 'express';
 import { ZodError } from 'zod';
 import type { ApiError, ApiErrorCode } from '@hisabai/shared';
 import type { Logger } from '../lib/logger.js';
+import type { ErrorReporter } from '../lib/observability.js';
 
 export class AppError extends Error {
   public readonly statusCode: number;
@@ -33,7 +34,10 @@ function isMalformedJsonError(err: unknown): boolean {
   return (record.status === 400 || record.statusCode === 400) && 'body' in err;
 }
 
-export function createErrorHandler(logger: Logger): ErrorRequestHandler {
+export function createErrorHandler(
+  logger: Logger,
+  errorReporter?: ErrorReporter,
+): ErrorRequestHandler {
   return (err, req, res, next) => {
     void next;
 
@@ -89,6 +93,11 @@ export function createErrorHandler(logger: Logger): ErrorRequestHandler {
 
     const activeLogger = req.log ?? logger;
     activeLogger.error({ err, requestId: req.id }, 'Unhandled request error');
+    void errorReporter?.captureException(err, {
+      requestId: req.id,
+      method: req.method,
+      path: req.path,
+    });
 
     const payload: ApiError = {
       error: {

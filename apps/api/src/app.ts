@@ -1,10 +1,15 @@
 import cors, { type CorsOptions } from 'cors';
-import express, { type Express } from 'express';
+import express, { type Express, type RequestHandler } from 'express';
 import rateLimit from 'express-rate-limit';
 import helmet from 'helmet';
 import type { ApiError, DbStatus } from '@hisabai/shared';
 import type { ApiEnv } from './config/env.js';
 import { createLogger, type Logger } from './lib/logger.js';
+import {
+  createErrorReporter,
+  evaluateOperationalAlerts,
+  type ErrorReporter,
+} from './lib/observability.js';
 import {
   createSupabaseAdminClient,
   createSupabaseTokenVerifier,
@@ -16,6 +21,7 @@ import { requestIdMiddleware } from './middleware/requestId.js';
 import { createRequestLoggerMiddleware } from './middleware/requestLogger.js';
 import { createRequireAuth } from './middleware/requireAuth.js';
 import { requireBusinessType } from './middleware/requireBusinessType.js';
+import { createRequireEntitlement } from './middleware/requireEntitlement.js';
 import { createRequireInternalToken } from './middleware/requireInternalToken.js';
 import { createRequirePlatformAdmin } from './middleware/requirePlatformAdmin.js';
 import { createResolveBusiness } from './middleware/resolveBusiness.js';
@@ -23,6 +29,8 @@ import { createAdminService } from './modules/admin/adminService.js';
 import { createAILogService } from './modules/ai/aiLogService.js';
 import { createGeminiProvider } from './modules/ai/geminiProvider.js';
 import type { AIProvider } from './modules/ai/types.js';
+import { createStubBillingProvider } from './modules/billing/stubBillingProvider.js';
+import type { BillingProvider } from './modules/billing/types.js';
 import { createDairyService } from './modules/dairy/dairyService.js';
 import { createCustomerService } from './modules/khata/customerService.js';
 import { createLedgerService } from './modules/khata/ledgerService.js';
@@ -31,6 +39,7 @@ import { createMockPaymentProvider } from './modules/payments/mockProvider.js';
 import { createPaymentService } from './modules/payments/paymentService.js';
 import type { PaymentProvider } from './modules/payments/types.js';
 import { createReminderService } from './modules/reminders/reminderService.js';
+import { createSubscriptionService } from './modules/subscriptions/subscriptionService.js';
 import { createInboundWhatsAppProcessor } from './modules/whatsapp/inboundProcessor.js';
 import {
   createWhatsAppMediaClient,
@@ -47,6 +56,10 @@ import { createLedgerRouter, createReportsRouter } from './routes/ledger.js';
 import { createMeRouter } from './routes/me.js';
 import { createPaymentsRouter } from './routes/payments.js';
 import { createInternalRemindersRouter, createRemindersRouter } from './routes/reminders.js';
+import {
+  createInternalSubscriptionsRouter,
+  createSubscriptionsRouter,
+} from './routes/subscriptions.js';
 import { createTransactionsRouter } from './routes/transactions.js';
 import { createWebhooksRouter } from './routes/webhooks.js';
 import type { DbPoolLike } from './services/auditLog.js';
@@ -63,6 +76,8 @@ export interface CreateAppDeps {
   aiProvider?: AIProvider;
   mediaClient?: WhatsAppMediaClient;
   paymentProvider?: PaymentProvider;
+  billingProvider?: BillingProvider;
+  errorReporter?: ErrorReporter;
   now?: () => Date;
   onWebhookProcessorReady?: (processor: ReturnType<typeof createInboundWhatsAppProcessor>) => void;
   registerExtraRoutes?: (app: Express) => void;
@@ -186,6 +201,13 @@ export function createApp(deps: CreateAppDeps): Express {
       ledgerService,
       now: deps.now,
     });
+    const billingProvider = deps.billingProvider ?? createStubBillingProvider(env.API_PUBLIC_URL);
+    const subscriptionService = createSubscriptionService({
+      pool: deps.pool,
+      billingProvider,
+      logger,
+      now: deps.now,
+    });
     const aiLogService = createAILogService(deps.pool, logger);
     const aiProvider = deps.aiProvider ?? createGeminiProvider({ env, aiLogService, logger });
     const mediaClient = deps.mediaClient ?? createWhatsAppMediaClient({ env });
@@ -197,6 +219,7 @@ export function createApp(deps: CreateAppDeps): Express {
       ledgerService,
       reminderService,
       dairyService,
+      subscriptionService,
       aiProvider,
       mediaClient,
       aiConfidenceThreshold: env.AI_CONFIDENCE_THRESHOLD,
@@ -207,41 +230,95 @@ export function createApp(deps: CreateAppDeps): Express {
     });
     deps.onWebhookProcessorReady?.(inboundProcessor);
 
+    const webhookLimiter = rateLimit({
+      windowMs: env.WEBHOOK_RATE_LIMIT_WINDOW_MS,
+      limit: env.WEBHOOK_RATE_LIMIT_MAX_REQUESTS,
+      standardHeaders: 'draft-7',
+      legacyHeaders: false,
+      handler(req, res) {
+        const payload: ApiError = {
+          error: {
+            code: 'RATE_LIMITED',
+            message: 'Too many webhook requests, please try again shortly',
+            requestId: req.id,
+          },
+        };
+        res.status(429).json(payload);
+      },
+    });
+    app.use('/api/webhooks', webhookLimiter);
+
+    const checkReadEntitlement = createRequireEntitlement(subscriptionService, 'read');
+    const checkWriteEntitlement = createRequireEntitlement(subscriptionService, 'write');
+    const checkCustomerCreateEntitlement = createRequireEntitlement(
+      subscriptionService,
+      'create_customer',
+    );
+    const enforceMethodEntitlement =
+      (options: { postCreatesCustomer?: boolean } = {}): RequestHandler =>
+      (req, res, next) => {
+        if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+          checkReadEntitlement(req, res, next);
+          return;
+        }
+        if (options.postCreatesCustomer && req.method === 'POST') {
+          checkCustomerCreateEntitlement(req, res, next);
+          return;
+        }
+        checkWriteEntitlement(req, res, next);
+      };
+
     app.use(createWebhooksRouter({ env, inboundProcessor, paymentService }));
     app.use(createAuthRouter({ env, consumeMagicLink: magicLinkService.consumeMagicLink }));
     app.use(createMeRouter({ pool: deps.pool, requireAuth }));
     app.use(createBusinessesRouter({ pool: deps.pool, requireAuth, resolveBusiness }));
+    app.use(
+      '/api/subscriptions',
+      requireAuth,
+      createSubscriptionsRouter({ subscriptionService, resolveBusiness }),
+    );
 
     // Khata routes mount requireAuth + resolveBusiness at the prefix before sub-route :id params
     app.use(
       '/api/customers',
       requireAuth,
       resolveBusiness,
+      enforceMethodEntitlement({ postCreatesCustomer: true }),
       createCustomersRouter({ customerService }),
     );
     app.use(
       '/api/transactions',
       requireAuth,
       resolveBusiness,
+      enforceMethodEntitlement(),
       createTransactionsRouter({ ledgerService }),
     );
-    app.use('/api/ledger', requireAuth, resolveBusiness, createLedgerRouter({ ledgerService }));
+    app.use(
+      '/api/ledger',
+      requireAuth,
+      resolveBusiness,
+      checkReadEntitlement,
+      createLedgerRouter({ ledgerService }),
+    );
     app.use(
       '/api/reports',
       requireAuth,
       resolveBusiness,
+      checkReadEntitlement,
       createReportsRouter({ ledgerService, customerService }),
     );
     app.use(
       '/api/reminders',
       requireAuth,
       resolveBusiness,
+      enforceMethodEntitlement(),
       createRemindersRouter({ reminderService }),
     );
     app.use(
       '/api/payments',
       requireAuth,
       resolveBusiness,
+      enforceMethodEntitlement(),
       createPaymentsRouter({ paymentService }),
     );
     app.use(
@@ -249,12 +326,18 @@ export function createApp(deps: CreateAppDeps): Express {
       requireAuth,
       resolveBusiness,
       requireBusinessType('dairy'),
+      enforceMethodEntitlement(),
       createDairyRouter({ dairyService }),
     );
     app.use(
       '/api/internal/reminders',
       createRequireInternalToken(env.INTERNAL_REMINDERS_TOKEN),
       createInternalRemindersRouter({ reminderService }),
+    );
+    app.use(
+      '/api/internal/subscriptions',
+      createRequireInternalToken(env.INTERNAL_REMINDERS_TOKEN),
+      createInternalSubscriptionsRouter({ subscriptionService, whatsappClient }),
     );
 
     const adminService = createAdminService({
@@ -265,7 +348,15 @@ export function createApp(deps: CreateAppDeps): Express {
       checkDb,
       now: deps.now,
     });
-    app.use('/api/admin', requireAuth, createAdminRouter({ adminService, requirePlatformAdmin }));
+    app.use(
+      '/api/admin',
+      requireAuth,
+      createAdminRouter({
+        adminService,
+        requirePlatformAdmin,
+        evaluateAlerts: (windowHours) => evaluateOperationalAlerts(deps.pool!, windowHours),
+      }),
+    );
   }
   deps.registerExtraRoutes?.(app);
 
@@ -281,8 +372,16 @@ export function createApp(deps: CreateAppDeps): Express {
     res.status(404).json(payload);
   });
 
-  // 9. Central error handler
-  app.use(createErrorHandler(logger));
+  // 9. Central error handler + optional Sentry capture
+  const errorReporter =
+    deps.errorReporter ??
+    createErrorReporter({
+      dsn: env.SENTRY_DSN,
+      environment: env.SENTRY_ENVIRONMENT,
+      release: env.APP_VERSION,
+      logger,
+    });
+  app.use(createErrorHandler(logger, errorReporter));
 
   return app;
 }

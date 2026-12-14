@@ -8,6 +8,7 @@ import {
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { Logger } from '../../lib/logger.js';
 import { writeAuditLog, type DbPoolLike, type DbQueryable } from '../../services/auditLog.js';
+import { ensureDefaultTrialSubscription } from '../subscriptions/subscriptionService.js';
 import { ONBOARDING_MESSAGES } from './messages.js';
 import { SESSION_TTL_MS, transitionOnboarding } from './stateMachine.js';
 import type { HandleOnboardingResult, OnboardingSessionSnapshot } from './types.js';
@@ -354,6 +355,8 @@ export function createOnboardingService(deps: OnboardingServiceDeps) {
                ON CONFLICT (business_id, user_id) DO NOTHING`,
               [businessId, userId],
             );
+
+            await ensureDefaultTrialSubscription(client, businessId, now);
 
             await writeAuditLog(client, {
               businessId,

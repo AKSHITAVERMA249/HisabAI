@@ -307,6 +307,32 @@ export const WHATSAPP_MESSAGES = {
     ].join('\n');
   },
 
+  subscriptionExpiredWriteBlocked(businessName: string): string {
+    return `*${businessName}* ka HisabAI plan/trial expire ho chuka hai. Aap purana balance dekh sakte hain, lekin nayi entry ke liye kripya dashboard par subscription renew karein.`;
+  },
+
+  subscriptionExpiredRenewalNotice(businessName: string): string {
+    return `Note: *${businessName}* ka HisabAI subscription expire ho chuka hai (abhi sirf purana balance dekh sakte hain). Nayi entry jodne ke liye dashboard se plan renew karein.`;
+  },
+
+  customerLimitReached(limit: number): string {
+    return `Aapke current plan ki customer limit (${limit}) poori ho gayi hai. Naye customers jodne ke liye kripya plan upgrade karein.`;
+  },
+
+  usageSoftWarning80(
+    metric: 'whatsapp_messages' | 'ai_requests',
+    current: number,
+    limit: number,
+  ): string {
+    const label = metric === 'whatsapp_messages' ? 'WhatsApp messages' : 'AI requests';
+    return `Alert: Aapne is mahine apni ${label} quota ka 80%+ (${current}/${limit}) use kar liya hai.`;
+  },
+
+  usageBlocked100(metric: 'whatsapp_messages' | 'ai_requests', limit: number): string {
+    const label = metric === 'whatsapp_messages' ? 'WhatsApp messages' : 'AI requests';
+    return `Aapki is mahine ki ${label} limit (${limit}) poori ho gayi hai. Bina rukawat jaari rakhne ke liye dashboard se apna plan upgrade karein.`;
+  },
+
   lowConfidenceClarification(): string {
     return 'Aapka message thoda saaf nahi tha. Kripya dubara likhein (jaise: "Ramesh ko 500 udhaar likho" ya "Ramesh ne 300 diye").';
   },

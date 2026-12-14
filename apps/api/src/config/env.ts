@@ -71,6 +71,11 @@ const rawApiEnvSchema = z.object({
   PAYMENT_PROVIDER: z.enum(['mock']).default('mock'),
   PAYMENT_WEBHOOK_SECRET: z.string().min(1).default('hisabai-dev-payment-webhook-secret'),
   INTERNAL_REMINDERS_TOKEN: z.string().min(1).default('hisabai-dev-internal-reminders-token'),
+  BILLING_PROVIDER: z.enum(['stub']).default('stub'),
+  SENTRY_DSN: z.string().trim().default(''),
+  SENTRY_ENVIRONMENT: z.string().trim().min(1).default('development'),
+  WEBHOOK_RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(60_000),
+  WEBHOOK_RATE_LIMIT_MAX_REQUESTS: z.coerce.number().int().positive().default(300),
   DATABASE_URL: z.string().url(),
   SUPABASE_URL: z.string().url(),
   SUPABASE_ANON_KEY: z.string().min(1),
@@ -105,6 +110,11 @@ export interface ApiEnv {
   PAYMENT_PROVIDER: 'mock';
   PAYMENT_WEBHOOK_SECRET: string;
   INTERNAL_REMINDERS_TOKEN: string;
+  BILLING_PROVIDER: 'stub';
+  SENTRY_DSN: string;
+  SENTRY_ENVIRONMENT: string;
+  WEBHOOK_RATE_LIMIT_WINDOW_MS: number;
+  WEBHOOK_RATE_LIMIT_MAX_REQUESTS: number;
   DATABASE_URL: string;
   SUPABASE_URL: string;
   SUPABASE_ANON_KEY: string;
@@ -141,6 +151,11 @@ export function parseEnv(raw: Record<string, string | undefined>): ApiEnv {
     PAYMENT_PROVIDER: parsed.PAYMENT_PROVIDER,
     PAYMENT_WEBHOOK_SECRET: parsed.PAYMENT_WEBHOOK_SECRET,
     INTERNAL_REMINDERS_TOKEN: parsed.INTERNAL_REMINDERS_TOKEN,
+    BILLING_PROVIDER: parsed.BILLING_PROVIDER,
+    SENTRY_DSN: parsed.SENTRY_DSN,
+    SENTRY_ENVIRONMENT: parsed.SENTRY_ENVIRONMENT,
+    WEBHOOK_RATE_LIMIT_WINDOW_MS: parsed.WEBHOOK_RATE_LIMIT_WINDOW_MS,
+    WEBHOOK_RATE_LIMIT_MAX_REQUESTS: parsed.WEBHOOK_RATE_LIMIT_MAX_REQUESTS,
     DATABASE_URL: parsed.DATABASE_URL,
     SUPABASE_URL: parsed.SUPABASE_URL,
     SUPABASE_ANON_KEY: parsed.SUPABASE_ANON_KEY,

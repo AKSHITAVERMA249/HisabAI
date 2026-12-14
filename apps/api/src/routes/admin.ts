@@ -9,6 +9,7 @@ import {
   CreateSupportGrantBodySchema,
   DisableUserBodySchema,
   TenantStatusActionBodySchema,
+  type OperationalAlertSummary,
   type PlatformAdminRole,
 } from '@hisabai/shared';
 import type { createAdminService } from '../modules/admin/adminService.js';
@@ -24,9 +25,14 @@ const TenantLedgerQuerySchema = AdminPaginationQuerySchema.extend({
 export interface AdminRouterDeps {
   adminService: ReturnType<typeof createAdminService>;
   requirePlatformAdmin: (...roles: PlatformAdminRole[]) => RequestHandler;
+  evaluateAlerts?: (windowHours?: number) => Promise<OperationalAlertSummary>;
 }
 
-export function createAdminRouter({ adminService, requirePlatformAdmin }: AdminRouterDeps): Router {
+export function createAdminRouter({
+  adminService,
+  requirePlatformAdmin,
+  evaluateAlerts,
+}: AdminRouterDeps): Router {
   const router = Router();
   const anyAdmin = requirePlatformAdmin('super_admin', 'support');
   const superAdminOnly = requirePlatformAdmin('super_admin');
@@ -42,6 +48,16 @@ export function createAdminRouter({ adminService, requirePlatformAdmin }: AdminR
     const overview = await adminService.getOverview();
     res.status(200).json(overview);
   });
+
+  if (evaluateAlerts) {
+    router.get('/alerts', anyAdmin, async (req, res) => {
+      const windowHours = req.query.window_hours
+        ? z.coerce.number().int().min(1).max(168).parse(req.query.window_hours)
+        : 24;
+      const summary = await evaluateAlerts(windowHours);
+      res.status(200).json(summary);
+    });
+  }
 
   router.get('/tenants', anyAdmin, async (req, res) => {
     const query = AdminTenantsQuerySchema.parse(req.query);

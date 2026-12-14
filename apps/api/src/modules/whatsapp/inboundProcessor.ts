@@ -25,6 +25,7 @@ import type { createLedgerService } from '../khata/ledgerService.js';
 import { getIstDateString } from '../khata/normalize.js';
 import type { createOnboardingService } from '../onboarding/service.js';
 import type { createReminderService } from '../reminders/reminderService.js';
+import type { createSubscriptionService } from '../subscriptions/subscriptionService.js';
 import { formatInrAmount, WHATSAPP_MESSAGES } from './formatter.js';
 import type { WhatsAppMediaClient } from './mediaClient.js';
 import type { WhatsAppClient } from './whatsappClient.js';
@@ -152,6 +153,7 @@ export interface InboundProcessorDeps {
   ledgerService: ReturnType<typeof createLedgerService>;
   reminderService?: ReturnType<typeof createReminderService>;
   dairyService?: ReturnType<typeof createDairyService>;
+  subscriptionService?: ReturnType<typeof createSubscriptionService>;
   aiProvider: AIProvider;
   mediaClient?: WhatsAppMediaClient;
   aiConfidenceThreshold?: number;
@@ -260,6 +262,26 @@ function isCustomerOptOutMessage(extracted: ExtractedInbound): boolean {
   return CUSTOMER_OPTOUT_KEYWORDS.has(normalized);
 }
 
+function isWriteIntentName(intent: IntentResult['intent']): boolean {
+  return (
+    intent === 'add_transaction' ||
+    intent === 'record_payment' ||
+    intent === 'add_customer' ||
+    intent === 'update_customer' ||
+    intent === 'send_reminder' ||
+    intent === 'add_milk_record'
+  );
+}
+
+function isReadIntentName(intent: IntentResult['intent']): boolean {
+  return (
+    intent === 'check_balance' ||
+    intent === 'get_history' ||
+    intent === 'get_daily_summary' ||
+    intent === 'get_milk_summary'
+  );
+}
+
 export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
   const {
     pool,
@@ -269,6 +291,7 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
     ledgerService,
     reminderService,
     dairyService,
+    subscriptionService,
     aiProvider,
     mediaClient,
     logger,
@@ -675,6 +698,20 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
         : clarification;
       await whatsappClient.sendText(senderPhone, body);
       return;
+    }
+
+    if (subscriptionService && isWriteIntentName(intentResult.intent)) {
+      const decision = await subscriptionService.checkEntitlement(activeBusiness.business_id, {
+        kind: intentResult.intent === 'add_customer' ? 'create_customer' : 'write',
+      });
+      if (!decision.allowed) {
+        const blockMsg =
+          decision.reason === 'CUSTOMER_LIMIT_REACHED'
+            ? WHATSAPP_MESSAGES.customerLimitReached(decision.subscription.limits.customers)
+            : WHATSAPP_MESSAGES.subscriptionExpiredWriteBlocked(activeBusiness.business_name);
+        await whatsappClient.sendText(senderPhone, blockMsg);
+        return;
+      }
     }
 
     switch (intentResult.intent) {
@@ -1474,6 +1511,29 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
         return;
       }
 
+      let waSoftWarning: string | null = null;
+      if (subscriptionService) {
+        const waQuota = await subscriptionService.consumeQuota(
+          activeBusiness.business_id,
+          'whatsapp_messages',
+        );
+        if (waQuota.blocked100) {
+          await whatsappClient.sendText(
+            senderPhone,
+            WHATSAPP_MESSAGES.usageBlocked100('whatsapp_messages', waQuota.limit),
+          );
+          await markMessageStatus(msg.id, 'done', { businessId: resolvedBusinessId });
+          return;
+        }
+        if (waQuota.warning80Triggered) {
+          waSoftWarning = WHATSAPP_MESSAGES.usageSoftWarning80(
+            'whatsapp_messages',
+            waQuota.current,
+            waQuota.limit,
+          );
+        }
+      }
+
       const parsedPending = convRow?.pending_action
         ? PendingActionSchema.safeParse(convRow.pending_action)
         : null;
@@ -1507,6 +1567,25 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
           return;
         }
 
+        if (subscriptionService) {
+          const createsCustomer =
+            pendingAction.kind === 'confirm_add_customer' ||
+            pendingAction.kind === 'confirm_create_and_tx';
+          const decision = await subscriptionService.checkEntitlement(pendingAction.business_id, {
+            kind: createsCustomer ? 'create_customer' : 'write',
+          });
+          if (!decision.allowed) {
+            await upsertConversationState(senderPhone, activeBusiness.business_id, null, null);
+            const blockMsg =
+              decision.reason === 'CUSTOMER_LIMIT_REACHED'
+                ? WHATSAPP_MESSAGES.customerLimitReached(decision.subscription.limits.customers)
+                : WHATSAPP_MESSAGES.subscriptionExpiredWriteBlocked(activeBusiness.business_name);
+            await whatsappClient.sendText(senderPhone, blockMsg);
+            await markMessageStatus(msg.id, 'done', { businessId: resolvedBusinessId });
+            return;
+          }
+        }
+
         const outcome = await executePendingConfirmation({
           senderPhone,
           pending: pendingAction,
@@ -1514,6 +1593,9 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
         });
         await upsertConversationState(senderPhone, outcome.businessId, null, null);
         await whatsappClient.sendText(senderPhone, outcome.replyText);
+        if (waSoftWarning) {
+          await whatsappClient.sendText(senderPhone, waSoftWarning);
+        }
         await markMessageStatus(msg.id, 'done', { businessId: outcome.businessId });
         return;
       }
@@ -1706,6 +1788,29 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
       const customerNames = namesRes.rows.map((r) => r.name);
 
       // 5. Extract intent via AIProvider (with business_id bound only for backend ai_processing_logs)
+      let aiSoftWarning: string | null = null;
+      if (subscriptionService) {
+        const aiQuota = await subscriptionService.consumeQuota(
+          activeBusiness.business_id,
+          'ai_requests',
+        );
+        if (aiQuota.blocked100) {
+          await whatsappClient.sendText(
+            senderPhone,
+            WHATSAPP_MESSAGES.usageBlocked100('ai_requests', aiQuota.limit),
+          );
+          await markMessageStatus(msg.id, 'done', { businessId: resolvedBusinessId });
+          return;
+        }
+        if (aiQuota.warning80Triggered) {
+          aiSoftWarning = WHATSAPP_MESSAGES.usageSoftWarning80(
+            'ai_requests',
+            aiQuota.current,
+            aiQuota.limit,
+          );
+        }
+      }
+
       let intentResult: IntentResult;
       try {
         intentResult = await runWithAIBusinessContext(activeBusiness.business_id, () =>
@@ -1735,6 +1840,25 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
         intentResult,
         voiceTranscript,
       });
+
+      if (subscriptionService && isReadIntentName(intentResult.intent)) {
+        const readCheck = await subscriptionService.checkEntitlement(activeBusiness.business_id, {
+          kind: 'read',
+        });
+        if (readCheck.expired) {
+          await whatsappClient.sendText(
+            senderPhone,
+            WHATSAPP_MESSAGES.subscriptionExpiredRenewalNotice(activeBusiness.business_name),
+          );
+        }
+      }
+
+      if (waSoftWarning) {
+        await whatsappClient.sendText(senderPhone, waSoftWarning);
+      }
+      if (aiSoftWarning) {
+        await whatsappClient.sendText(senderPhone, aiSoftWarning);
+      }
 
       await markMessageStatus(msg.id, 'done', { businessId: resolvedBusinessId });
     } catch (error) {
