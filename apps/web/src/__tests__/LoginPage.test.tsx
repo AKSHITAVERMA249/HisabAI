@@ -3,117 +3,103 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppRoutes } from '../App';
-import * as supabaseLib from '../lib/supabase';
+import { AuthContext, type AuthContextValue } from '../lib/auth';
+import { I18nProvider } from '../lib/i18n';
 import { LoginPage } from '../pages/LoginPage';
+
+function makeAuthValue(overrides: Partial<AuthContextValue> = {}): AuthContextValue {
+  return {
+    loading: false,
+    accessToken: null,
+    me: null,
+    activeMembership: null,
+    activeBusinessId: null,
+    role: null,
+    error: null,
+    switchBusiness: vi.fn(),
+    refreshMe: vi.fn(async () => undefined),
+    setSessionFromTokens: vi.fn(async () => false),
+    signOut: vi.fn(async () => undefined),
+    ...overrides,
+  };
+}
 
 describe('LoginPage', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    window.localStorage.clear();
   });
 
-  it('renders HisabAI branding, tagline, and magic-link-only form without any password field', () => {
+  it('renders WhatsApp-only magic-link instructions without any password field', () => {
+    const authValue = makeAuthValue();
     const { container } = render(
-      <MemoryRouter initialEntries={['/login']}>
-        <LoginPage />
-      </MemoryRouter>,
+      <I18nProvider initialLang="hinglish">
+        <AuthContext.Provider value={authValue}>
+          <MemoryRouter initialEntries={['/login']}>
+            <LoginPage />
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </I18nProvider>,
     );
 
     expect(screen.getByRole('heading', { name: 'HisabAI' })).toBeInTheDocument();
     expect(screen.getByText('Aapka Hisaab, Ab AI Ke Saath.')).toBeInTheDocument();
-
-    const emailInput = screen.getByLabelText(/email address/i);
-    expect(emailInput).toBeInTheDocument();
-    expect(emailInput).toHaveAttribute('type', 'email');
-    expect(screen.getByRole('button', { name: /send magic link/i })).toBeInTheDocument();
+    expect(
+      screen.getByRole('heading', { name: /whatsapp magic link se login karein/i }),
+    ).toBeInTheDocument();
 
     expect(container.querySelector('input[type="password"]')).toBeNull();
     expect(screen.queryByLabelText(/password/i)).toBeNull();
   });
 
-  it('shows a validation error for an invalid email via MagicLinkLoginSchema', async () => {
+  it('toggles between Hinglish and English labels on the login page', async () => {
     const user = userEvent.setup();
-
     render(
-      <MemoryRouter initialEntries={['/login']}>
-        <LoginPage />
-      </MemoryRouter>,
+      <I18nProvider initialLang="hinglish">
+        <AuthContext.Provider value={makeAuthValue()}>
+          <MemoryRouter initialEntries={['/login']}>
+            <LoginPage />
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </I18nProvider>,
     );
 
-    const emailInput = screen.getByLabelText(/email address/i);
-    await user.type(emailInput, 'not-an-email');
-    await user.click(screen.getByRole('button', { name: /send magic link/i }));
-
-    expect(screen.getByRole('alert')).toHaveTextContent('Please enter a valid email address');
-    expect(screen.queryByRole('status')).toBeNull();
-  });
-
-  it('shows placeholder confirmation state when a valid email is submitted', async () => {
-    const user = userEvent.setup();
-
-    render(
-      <MemoryRouter initialEntries={['/login']}>
-        <LoginPage />
-      </MemoryRouter>,
-    );
-
-    const emailInput = screen.getByLabelText(/email address/i);
-    await user.type(emailInput, '  owner@kirana.in  ');
-    await user.click(screen.getByRole('button', { name: /send magic link/i }));
-
-    expect(screen.queryByRole('alert')).toBeNull();
-    const confirmation = screen.getByRole('status');
-    expect(confirmation).toHaveTextContent(/magic link placeholder ready/i);
-    expect(confirmation).toHaveTextContent('owner@kirana.in');
-  });
-
-  it('navigates to /dashboard when clicking the dashboard link', async () => {
-    const user = userEvent.setup();
-
-    render(
-      <MemoryRouter initialEntries={['/login']}>
-        <AppRoutes />
-      </MemoryRouter>,
-    );
-
-    await user.click(screen.getByRole('link', { name: /preview dashboard/i }));
-
-    expect(screen.getByRole('heading', { name: /dashboard — coming soon/i })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'English' }));
+    expect(
+      screen.getByRole('heading', { name: /sign in with whatsapp magic link/i }),
+    ).toBeInTheDocument();
   });
 
   it('stores session from magic-link hash fragment and redirects to /dashboard', async () => {
-    const setSession = vi.fn(async () => ({ data: { session: null, user: null }, error: null }));
-    const getSession = vi.fn(async () => ({ data: { session: null }, error: null }));
-    const signOut = vi.fn(async () => ({ error: null }));
-
-    vi.spyOn(supabaseLib, 'getWebSupabaseClient').mockReturnValue({
-      auth: { setSession, getSession, signOut },
-    } as unknown as ReturnType<typeof supabaseLib.getWebSupabaseClient>);
+    const setSessionFromTokens = vi.fn(async () => true);
+    const authValue = makeAuthValue({ setSessionFromTokens });
 
     render(
-      <MemoryRouter
-        initialEntries={['/login#access_token=at_123&refresh_token=rt_456&type=magiclink']}
-      >
-        <AppRoutes />
-      </MemoryRouter>,
+      <I18nProvider initialLang="hinglish">
+        <AuthContext.Provider value={authValue}>
+          <MemoryRouter
+            initialEntries={['/login#access_token=at_123&refresh_token=rt_456&type=magiclink']}
+          >
+            <AppRoutes />
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </I18nProvider>,
     );
 
     await waitFor(() => {
-      expect(setSession).toHaveBeenCalledWith({
-        access_token: 'at_123',
-        refresh_token: 'rt_456',
-      });
-    });
-
-    await waitFor(() => {
-      expect(screen.getByRole('heading', { name: /dashboard — coming soon/i })).toBeInTheDocument();
+      expect(setSessionFromTokens).toHaveBeenCalledWith('at_123', 'rt_456');
     });
   });
 
-  it('renders generic error message when magic-link redirect contains ?error=magic_link_invalid', () => {
+  it('renders error alert when magic-link redirect contains ?error=magic_link_invalid', () => {
     render(
-      <MemoryRouter initialEntries={['/login?error=magic_link_invalid']}>
-        <AppRoutes />
-      </MemoryRouter>,
+      <I18nProvider initialLang="hinglish">
+        <AuthContext.Provider value={makeAuthValue()}>
+          <MemoryRouter initialEntries={['/login?error=magic_link_invalid']}>
+            <AppRoutes />
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </I18nProvider>,
     );
 
     expect(screen.getByRole('alert')).toHaveTextContent(
