@@ -1,29 +1,27 @@
-import { type FormEvent, useEffect, useState } from 'react';
-import { Link, useLocation, useNavigate } from 'react-router-dom';
-import { MagicLinkLoginSchema } from '@hisabai/shared';
-import { getWebSupabaseClient } from '../lib/supabase';
-
-const GENERIC_MAGIC_LINK_ERROR =
-  'Yeh login link invalid ya expire ho chuka hai. Kripya WhatsApp se naya link mangwayein.';
+import { useEffect, useRef, useState } from 'react';
+import { Navigate, useLocation, useNavigate } from 'react-router-dom';
+import { useAuth } from '../lib/auth';
+import { useI18n } from '../lib/i18n';
 
 export function LoginPage() {
   const location = useLocation();
   const navigate = useNavigate();
+  const { loading, accessToken: existingToken, setSessionFromTokens } = useAuth();
+  const { lang, setLang, t } = useI18n();
 
-  const [email, setEmail] = useState('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [submittedEmail, setSubmittedEmail] = useState<string | null>(null);
   const [processingLink, setProcessingLink] = useState(false);
+  const processedHashRef = useRef<string | null>(null);
 
   useEffect(() => {
     const searchParams = new URLSearchParams(location.search);
     if (searchParams.get('error')) {
-      setErrorMessage(GENERIC_MAGIC_LINK_ERROR);
+      setErrorMessage(t.login.invalidLink);
       return;
     }
 
     const rawHash = location.hash.startsWith('#') ? location.hash.slice(1) : location.hash;
-    if (!rawHash) {
+    if (!rawHash || processedHashRef.current === rawHash) {
       return;
     }
 
@@ -35,152 +33,120 @@ export function LoginPage() {
       return;
     }
 
-    const supabase = getWebSupabaseClient();
-    if (!supabase) {
-      setErrorMessage(GENERIC_MAGIC_LINK_ERROR);
-      return;
-    }
-
+    processedHashRef.current = rawHash;
     let cancelled = false;
     setProcessingLink(true);
     setErrorMessage(null);
 
-    void supabase.auth
-      .setSession({
-        access_token: accessToken,
-        refresh_token: refreshToken,
-      })
-      .then(({ error }) => {
-        if (cancelled) {
-          return;
-        }
-        if (error) {
-          setProcessingLink(false);
-          setErrorMessage(GENERIC_MAGIC_LINK_ERROR);
+    void setSessionFromTokens(accessToken, refreshToken)
+      .then((ok) => {
+        if (!ok) {
+          if (!cancelled) {
+            setProcessingLink(false);
+            setErrorMessage(t.login.invalidLink);
+          }
           return;
         }
         if (typeof window !== 'undefined' && window.history?.replaceState) {
           window.history.replaceState(null, '', '/login');
         }
-        void navigate('/dashboard', { replace: true });
+        if (!cancelled) {
+          void navigate('/dashboard', { replace: true });
+        }
       })
       .catch(() => {
         if (!cancelled) {
           setProcessingLink(false);
-          setErrorMessage(GENERIC_MAGIC_LINK_ERROR);
+          setErrorMessage(t.login.invalidLink);
         }
       });
 
     return () => {
       cancelled = true;
     };
-  }, [location.hash, location.search, navigate]);
+  }, [location.hash, location.search, navigate, setSessionFromTokens, t.login.invalidLink]);
 
-  function handleSubmit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const result = MagicLinkLoginSchema.safeParse({ email });
-
-    if (!result.success) {
-      const firstIssue = result.error.issues[0];
-      setErrorMessage(firstIssue?.message ?? 'Please enter a valid email address');
-      setSubmittedEmail(null);
-      return;
-    }
-
-    setErrorMessage(null);
-    setSubmittedEmail(result.data.email);
+  if (!loading && existingToken) {
+    return <Navigate to="/dashboard" replace />;
   }
 
   return (
-    <main className="flex min-h-screen items-center justify-center bg-slate-50 px-4 py-12">
-      <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-8 shadow-sm">
-        <header className="mb-8 text-center">
-          <div className="mx-auto mb-3 inline-flex h-11 w-11 items-center justify-center rounded-xl bg-emerald-600 text-lg font-bold text-white">
+    <main className="flex min-h-screen flex-col items-center justify-center bg-slate-50 px-4 py-10">
+      <div className="mb-4 flex w-full max-w-md justify-end">
+        <button
+          type="button"
+          onClick={() => setLang(lang === 'hinglish' ? 'en' : 'hinglish')}
+          className="cursor-pointer rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100"
+        >
+          {lang === 'hinglish' ? 'English' : 'Hinglish'}
+        </button>
+      </div>
+
+      <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-sm sm:p-8">
+        <header className="mb-6 text-center">
+          <div className="mx-auto mb-3 inline-flex h-12 w-12 items-center justify-center rounded-xl bg-emerald-700 text-xl font-bold text-white">
             H
           </div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900">HisabAI</h1>
-          <p className="mt-1 text-sm font-medium text-emerald-700">Aapka Hisaab, Ab AI Ke Saath.</p>
+          <p className="mt-1 text-sm font-medium text-emerald-800">{t.tagline}</p>
         </header>
 
-        <section aria-labelledby="magic-link-heading">
-          <h2 id="magic-link-heading" className="text-base font-semibold text-slate-900">
-            Sign in with Magic Link
+        <section aria-labelledby="magic-link-heading" className="space-y-4">
+          <div className="flex justify-center">
+            <span className="inline-flex items-center rounded-full bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-900">
+              {t.login.noPasswordBadge}
+            </span>
+          </div>
+
+          <h2 id="magic-link-heading" className="text-center text-lg font-semibold text-slate-900">
+            {t.login.heading}
           </h2>
-          <p className="mt-1 text-sm text-slate-600">
-            Enter your email address to receive a one-click sign-in link, or open the link sent on
-            WhatsApp.
-          </p>
+          <p className="text-center text-sm text-slate-600">{t.login.subtitle}</p>
 
           {processingLink && (
             <p
               role="status"
-              className="mt-4 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800"
+              className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2.5 text-sm font-medium text-emerald-900"
             >
-              Signing you in to HisabAI...
+              {t.login.signingIn}
             </p>
           )}
 
-          <form noValidate onSubmit={handleSubmit} className="mt-6 space-y-4">
-            <div>
-              <label htmlFor="email" className="block text-sm font-medium text-slate-700">
-                Email address
-              </label>
-              <input
-                id="email"
-                name="email"
-                type="email"
-                autoComplete="email"
-                placeholder="you@example.com"
-                value={email}
-                onChange={(event) => setEmail(event.target.value)}
-                aria-invalid={errorMessage !== null}
-                aria-describedby={errorMessage !== null ? 'email-error' : undefined}
-                className="mt-1.5 block w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20 focus:outline-none"
-              />
-            </div>
-
-            {errorMessage !== null && (
-              <p
-                id="email-error"
-                role="alert"
-                className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700"
-              >
-                {errorMessage}
-              </p>
-            )}
-
-            {submittedEmail !== null && (
-              <div
-                role="status"
-                className="rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-3 text-sm text-emerald-800"
-              >
-                <p className="font-medium">Magic link placeholder ready</p>
-                <p className="mt-0.5 text-emerald-700">
-                  A sign-in link for <span className="font-semibold">{submittedEmail}</span> will be
-                  sent once email magic links are enabled.
-                </p>
-              </div>
-            )}
-
-            <button
-              type="submit"
-              disabled={processingLink}
-              className="w-full cursor-pointer rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-emerald-700 focus:ring-2 focus:ring-emerald-600/40 focus:outline-none disabled:opacity-60"
+          {errorMessage !== null && (
+            <p
+              role="alert"
+              className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2.5 text-sm font-medium text-rose-800"
             >
-              Send Magic Link
-            </button>
-          </form>
-        </section>
+              {errorMessage}
+            </p>
+          )}
 
-        <footer className="mt-6 border-t border-slate-100 pt-5 text-center">
-          <Link
-            to="/dashboard"
-            className="text-sm font-medium text-emerald-700 hover:text-emerald-800 hover:underline"
-          >
-            Preview Dashboard &rarr;
-          </Link>
-        </footer>
+          <ol className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm text-slate-700">
+            <li className="flex gap-2.5">
+              <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-emerald-700 text-xs font-bold text-white">
+                1
+              </span>
+              <span>{t.login.step1}</span>
+            </li>
+            <li className="flex gap-2.5">
+              <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-emerald-700 text-xs font-bold text-white">
+                2
+              </span>
+              <span>{t.login.step2}</span>
+            </li>
+            <li className="flex gap-2.5">
+              <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-emerald-700 text-xs font-bold text-white">
+                3
+              </span>
+              <span>{t.login.step3}</span>
+            </li>
+          </ol>
+
+          <p className="text-center text-xs text-slate-600">{t.login.whatsappOnlyNote}</p>
+        </section>
       </div>
     </main>
   );
 }
+
+export default LoginPage;
