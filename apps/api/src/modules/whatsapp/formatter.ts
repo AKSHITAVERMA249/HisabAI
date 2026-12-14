@@ -47,6 +47,14 @@ export const WHATSAPP_MESSAGES = {
     return `"${businessName}" select ho gaya! Ab aap Hindi/Hinglish mein hisab likh ya pooch sakte hain.`;
   },
 
+  businessSuspended(businessName: string): string {
+    return `*${businessName}* ka HisabAI account abhi temporarily suspend hai. Operations dubara chalu karne ke liye kripya HisabAI support se sampark karein.`;
+  },
+
+  userDisabled(): string {
+    return 'Aapka HisabAI user account abhi disabled hai. Kripya support se sampark karein.';
+  },
+
   customerNotFound(query: string): string {
     return `"${query}" naam ka koi customer is business mein nahi mila. Kripya sahi naam check karein ya pehle customer add karein.`;
   },

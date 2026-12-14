@@ -144,6 +144,18 @@ export function createMagicLinkService(deps: MagicLinkServiceDeps) {
           return { ok: false };
         }
 
+        const profileCheck = await client.query<{ disabled_at: string | null }>(
+          `SELECT disabled_at::text AS disabled_at
+           FROM public.users_profile
+           WHERE id = $1
+           LIMIT 1`,
+          [row.user_id],
+        );
+        if (profileCheck.rows[0]?.disabled_at) {
+          await client.query('ROLLBACK');
+          return { ok: false };
+        }
+
         const session = await exchangeSession(row.user_id);
         await client.query('COMMIT');
 

@@ -3,6 +3,7 @@ import {
   PositiveMoneyAmountSchema,
   parseDecimalToPaise,
   type BusinessRole,
+  type BusinessStatus,
   type BusinessType,
   type IntentResult,
   type WhatsAppInboundMessage,
@@ -95,6 +96,8 @@ interface MemberBusinessRow {
   business_id: string;
   business_name: string;
   business_type: BusinessType;
+  business_status: BusinessStatus;
+  user_disabled_at: string | null;
   role: BusinessRole;
 }
 
@@ -926,6 +929,8 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
            b.id AS business_id,
            b.name AS business_name,
            b.business_type,
+           b.status AS business_status,
+           u.disabled_at::text AS user_disabled_at,
            bm.role
          FROM public.users_profile u
          INNER JOIN public.business_members bm
@@ -939,6 +944,12 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
       );
 
       const memberships = memberRes.rows;
+
+      if (memberships.some((m) => m.user_disabled_at !== null)) {
+        await whatsappClient.sendText(senderPhone, WHATSAPP_MESSAGES.userDisabled());
+        await markMessageStatus(msg.id, 'done');
+        return;
+      }
 
       const additionalSessionRes =
         memberships.length > 0
@@ -1027,6 +1038,16 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
 
       resolvedBusinessId = activeBusiness.business_id;
       await markMessageStatus(msg.id, 'processing', { businessId: resolvedBusinessId });
+
+      if (activeBusiness.business_status === 'suspended') {
+        await upsertConversationState(senderPhone, activeBusiness.business_id, null, null);
+        await whatsappClient.sendText(
+          senderPhone,
+          WHATSAPP_MESSAGES.businessSuspended(activeBusiness.business_name),
+        );
+        await markMessageStatus(msg.id, 'done', { businessId: resolvedBusinessId });
+        return;
+      }
 
       const parsedPending = convRow?.pending_action
         ? PendingActionSchema.safeParse(convRow.pending_action)

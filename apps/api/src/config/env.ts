@@ -4,7 +4,7 @@ import { ZodError, z } from 'zod';
 const corsAllowedOriginsSchema = z
   .string()
   .min(1)
-  .default('http://localhost:5173')
+  .default('http://localhost:5173,http://localhost:5175')
   .transform((value, ctx) => {
     const origins = value
       .split(',')

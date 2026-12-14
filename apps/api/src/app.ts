@@ -15,7 +15,9 @@ import { initWebhookRawBody, rawBodyVerify } from './middleware/rawBody.js';
 import { requestIdMiddleware } from './middleware/requestId.js';
 import { createRequestLoggerMiddleware } from './middleware/requestLogger.js';
 import { createRequireAuth } from './middleware/requireAuth.js';
+import { createRequirePlatformAdmin } from './middleware/requirePlatformAdmin.js';
 import { createResolveBusiness } from './middleware/resolveBusiness.js';
+import { createAdminService } from './modules/admin/adminService.js';
 import { createAILogService } from './modules/ai/aiLogService.js';
 import { createGeminiProvider } from './modules/ai/geminiProvider.js';
 import type { AIProvider } from './modules/ai/types.js';
@@ -28,6 +30,7 @@ import {
   type WhatsAppMediaClient,
 } from './modules/whatsapp/mediaClient.js';
 import { createWhatsAppClient, type WhatsAppClient } from './modules/whatsapp/whatsappClient.js';
+import { createAdminRouter } from './routes/admin.js';
 import { createAuthRouter } from './routes/auth.js';
 import { createBusinessesRouter } from './routes/businesses.js';
 import { createCustomersRouter } from './routes/customers.js';
@@ -121,7 +124,8 @@ export function createApp(deps: CreateAppDeps): Express {
   if (deps.pool) {
     const supabaseAdmin = createSupabaseAdminClient(env);
     const verifyAuthToken = deps.verifyAuthToken ?? createSupabaseTokenVerifier(supabaseAdmin);
-    const requireAuth = createRequireAuth(verifyAuthToken);
+    const requireAuth = createRequireAuth(verifyAuthToken, deps.pool);
+    const requirePlatformAdmin = createRequirePlatformAdmin(deps.pool);
     const resolveBusiness = createResolveBusiness(deps.pool);
     const magicLinkService = createMagicLinkService({
       env,
@@ -189,6 +193,16 @@ export function createApp(deps: CreateAppDeps): Express {
       resolveBusiness,
       createReportsRouter({ ledgerService, customerService }),
     );
+
+    const adminService = createAdminService({
+      pool: deps.pool,
+      supabaseAdmin,
+      customerService,
+      ledgerService,
+      checkDb,
+      now: deps.now,
+    });
+    app.use('/api/admin', requireAuth, createAdminRouter({ adminService, requirePlatformAdmin }));
   }
   deps.registerExtraRoutes?.(app);
 
