@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { ApiErrorSchema, HealthResponseSchema } from '@hisabai/shared';
 import { createApp } from '../app.js';
 import { parseEnv, type ApiEnv } from '../config/env.js';
-import { checkDbConnection } from '../db/pool.js';
+import { checkDbConnection, resolveDbSslConfig } from '../db/pool.js';
 import { isWebhookPath } from '../middleware/rawBody.js';
 
 function createTestEnv(overrides: Record<string, string> = {}): ApiEnv {
@@ -298,5 +298,24 @@ describe('API app foundation', () => {
     expect(failStatus.connected).toBe(false);
     expect(failStatus.error).toBe('Database connectivity check failed');
     expect(failStatus.error).not.toContain('secretpass');
+  });
+
+  it('resolveDbSslConfig disables SSL for local hosts and enables it for cloud Postgres', () => {
+    expect(resolveDbSslConfig('postgresql://postgres:postgres@127.0.0.1:54322/postgres')).toBe(
+      false,
+    );
+    expect(resolveDbSslConfig('postgresql://postgres:postgres@localhost:5432/postgres')).toBe(
+      false,
+    );
+    expect(
+      resolveDbSslConfig(
+        'postgresql://postgres.ref:pass@aws-0-eu-west-1.pooler.supabase.com:5432/postgres',
+      ),
+    ).toEqual({ rejectUnauthorized: false });
+    expect(
+      resolveDbSslConfig(
+        'postgresql://postgres.ref:pass@aws-0-eu-west-1.pooler.supabase.com:5432/postgres?sslmode=disable',
+      ),
+    ).toBe(false);
   });
 });
