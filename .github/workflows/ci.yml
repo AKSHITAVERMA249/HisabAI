@@ -57,6 +57,9 @@ jobs:
             echo "PAYMENT_PROVIDER=mock"
             echo "PAYMENT_WEBHOOK_SECRET=hisabai-ci-payment-webhook-secret"
             echo "INTERNAL_REMINDERS_TOKEN=hisabai-ci-internal-reminders-token"
+            echo "BILLING_PROVIDER=stub"
+            echo "SENTRY_ENVIRONMENT=ci"
+            echo "WEBHOOK_RATE_LIMIT_MAX_REQUESTS=300"
           } >> "$GITHUB_ENV"
 
       - name: Lint
@@ -70,6 +73,9 @@ jobs:
 
       - name: Build
         run: pnpm build
+
+      - name: Security checks (secrets scan & PII redaction)
+        run: pnpm security:check
 
       - name: Run tests
         run: pnpm test

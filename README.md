@@ -4,13 +4,16 @@
 
 HisabAI is a WhatsApp-first, AI-powered, multi-tenant digital khata SaaS for Indian shopkeepers and dairy farmers.
 
-This repository contains the **SPEC 01: Foundation** modular monolith (`pnpm` workspace):
+This repository implements the **HisabAI** modular monolith (`pnpm` workspace) across Specifications 01–10:
 
-- `apps/api`: Node.js + Express + TypeScript + Zod + Pino backend API
-- `apps/web`: React + Vite + TypeScript + Tailwind CSS v4 frontend
+- `apps/api`: Node.js + Express + TypeScript + Zod + Pino backend API (Khata ledger, WhatsApp Cloud API, Gemini AI intent extraction, Reminders & Payments, Dairy module, Subscriptions/Metering, Admin APIs, Sentry/Observability)
+- `apps/web`: React + Vite + TypeScript + Tailwind CSS v4 business dashboard (`app.hisabai.com`)
+- `apps/admin`: React + Vite + TypeScript + Tailwind Super Admin console with mandatory TOTP MFA (`admin.hisabai.com`)
 - `packages/shared`: Shared Zod schemas and TypeScript types (`@hisabai/shared`)
-- `supabase`: Local Supabase CLI configuration and migration scaffolding
-- `specs`: Task tracking (`specs/tasks/01-foundation.md`)
+- `supabase`: Supabase CLI configuration and SQL migrations (`20261214000000`–`20261214000009`)
+- `n8n`: Exportable scheduler workflows (HTTP-only with scoped token, zero DB credentials)
+- `loadtests`: k6 load test scripts (`loadtests/webhook-and-ledger.js`)
+- `docs`: [OpenAPI spec](docs/openapi.yaml), [Runbook](docs/runbook.md), [Env Guide](docs/env-guide.md), [Deployment Guide](docs/deployment-guide.md), [Backup & Restore Runbook](docs/backup-restore-runbook.md), and [Razorpay Feasibility](docs/razorpay-feasibility.md)
 
 ## Prerequisites
 
@@ -82,6 +85,9 @@ pnpm typecheck
 
 # Build all packages and apps
 pnpm build
+
+# Security & secret leak checks
+pnpm security:check
 ```
 
 ## Database Lifecycle Commands

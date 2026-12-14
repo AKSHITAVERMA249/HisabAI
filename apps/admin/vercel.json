@@ -1,0 +1,10 @@
+{
+  "buildCommand": "cd ../.. && pnpm --filter @hisabai/shared build && pnpm --filter @hisabai/admin build",
+  "outputDirectory": "dist",
+  "rewrites": [
+    {
+      "source": "/(.*)",
+      "destination": "/index.html"
+    }
+  ]
+}

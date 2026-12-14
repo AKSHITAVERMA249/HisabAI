@@ -1,0 +1,225 @@
+openapi: 3.1.0
+info:
+  title: HisabAI API
+  version: 1.0.0
+  description: WhatsApp-first, AI-powered, multi-tenant digital khata & dairy SaaS ("Aapka Hisaab, Ab AI Ke Saath.")
+servers:
+  - url: http://localhost:3001
+    description: Local API server
+  - url: https://api-staging.hisabai.com
+    description: Staging API server
+  - url: https://api.hisabai.com
+    description: Production API server
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    InternalTokenAuth:
+      type: http
+      scheme: bearer
+    BusinessHeader:
+      type: apiKey
+      in: header
+      name: X-Business-Id
+paths:
+  /health:
+    get:
+      summary: Health & DB connectivity readiness check
+      responses:
+        '200':
+          description: Healthy with DB connected
+        '503':
+          description: Database unreachable
+  /api/auth/magic-link/{token}:
+    get:
+      summary: Exchange one-time WhatsApp magic link token for Supabase session
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '302':
+          description: Redirects to web dashboard with session fragment
+        '401':
+          description: Invalid or expired magic link
+  /api/webhooks/whatsapp:
+    get:
+      summary: Meta WhatsApp Cloud API webhook verification challenge
+      responses:
+        '200':
+          description: Returns hub.challenge
+    post:
+      summary: Meta WhatsApp inbound message webhook (raw-body HMAC X-Hub-Signature-256 verified)
+      responses:
+        '200':
+          description: Accepted for idempotent async processing
+        '401':
+          description: Invalid Meta signature
+        '429':
+          description: Webhook rate limit exceeded
+  /api/webhooks/payments/{provider}:
+    post:
+      summary: Payment gateway webhook (raw-body HMAC verified, idempotent)
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Processed, duplicate, or flagged
+        '401':
+          description: Invalid webhook signature
+  /api/customers:
+    get:
+      summary: List/search customers in active business
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Paginated customer list with live balances
+    post:
+      summary: Create customer (subject to plan customer cap & active subscription)
+      security:
+        - BearerAuth: []
+      responses:
+        '201':
+          description: Customer created
+        '403':
+          description: Subscription expired or customer cap reached
+  /api/transactions:
+    post:
+      summary: Record CREDIT, PAYMENT, SALE, or ADJUSTMENT transaction (idempotent)
+      security:
+        - BearerAuth: []
+      responses:
+        '201':
+          description: Transaction recorded atomically in append-only ledger
+        '403':
+          description: Subscription expired or role forbidden
+  /api/ledger/{customerId}:
+    get:
+      summary: Fetch customer statement & live balance (allowed even if subscription expired)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: customerId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Customer statement & current balance
+  /api/reports/daily:
+    get:
+      summary: Daily khata summary (Asia/Kolkata boundaries)
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Daily summary totals
+  /api/reminders:
+    get:
+      summary: List reminders
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Reminder list
+    post:
+      summary: Create/send reminder (requires active subscription)
+      security:
+        - BearerAuth: []
+      responses:
+        '201':
+          description: Reminder created or dispatched
+  /api/payments/requests:
+    post:
+      summary: Generate customer payment link for live balance
+      security:
+        - BearerAuth: []
+      responses:
+        '201':
+          description: Payment request created
+  /api/dairy/records:
+    get:
+      summary: List dairy milk collection records (dairy business_type only)
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Milk records
+        '403':
+          description: Non-dairy business
+    post:
+      summary: Record milk collection entry (quantity x effective rate)
+      security:
+        - BearerAuth: []
+      responses:
+        '201':
+          description: Milk entry recorded
+        '403':
+          description: Non-dairy business or subscription expired
+  /api/dairy/settlements:
+    post:
+      summary: Generate monthly dairy settlement integrated with khata ledgerService
+      security:
+        - BearerAuth: []
+      responses:
+        '201':
+          description: Settlement generated
+  /api/subscriptions/plans:
+    get:
+      summary: List active subscription plans
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Plans catalog
+  /api/subscriptions/current:
+    get:
+      summary: Current subscription & monthly usage counters
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Subscription & usage summary
+  /api/subscriptions/checkout:
+    post:
+      summary: Start billing checkout / upgrade subscription plan
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Checkout result & updated subscription
+  /api/internal/reminders/run:
+    post:
+      summary: n8n scheduled reminder runner trigger
+      security:
+        - InternalTokenAuth: []
+      responses:
+        '200':
+          description: Reminder run summary
+  /api/internal/subscriptions/expiry-run:
+    post:
+      summary: n8n scheduled subscription expiry notification runner
+      security:
+        - InternalTokenAuth: []
+      responses:
+        '200':
+          description: Expiry notification summary
+  /api/admin/alerts:
+    get:
+      summary: Platform operational failure counters & alerts (MFA aal2 + platform admin)
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Operational alerts summary

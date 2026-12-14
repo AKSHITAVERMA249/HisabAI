@@ -9,6 +9,7 @@
     "dev": "pnpm --filter @hisabai/shared build && pnpm --parallel --stream --filter @hisabai/api --filter @hisabai/web dev",
     "dev:admin": "pnpm --filter @hisabai/shared build && pnpm --parallel --stream --filter @hisabai/api --filter @hisabai/admin dev",
     "build": "pnpm --filter @hisabai/shared build && pnpm --filter @hisabai/api build && pnpm --filter @hisabai/web build && pnpm --filter @hisabai/admin build",
+    "security:check": "node scripts/security-check.mjs",
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
