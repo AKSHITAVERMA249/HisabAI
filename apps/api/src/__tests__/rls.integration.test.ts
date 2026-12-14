@@ -355,6 +355,17 @@ describe('PostgreSQL RLS & append-only audit_logs integration', () => {
       name_normalized: 'client bypass',
     });
     expect(clientInsert.error).not.toBeNull();
+
+    // whatsapp_messages and conversation_state are unreadable and unwritable by anon and authenticated
+    for (const table of ['whatsapp_messages', 'conversation_state']) {
+      const anonRead = await anonClient.from(table).select('*');
+      expect(anonRead.data).toBeNull();
+      expect(anonRead.error).not.toBeNull();
+
+      const authRead = await userA.client.from(table).select('*');
+      expect(authRead.data).toBeNull();
+      expect(authRead.error).not.toBeNull();
+    }
   });
 
   it('blocks client INSERT/UPDATE/DELETE on businesses, business_members, and audit_logs, and allows only own users_profile UPDATE', async () => {

@@ -10,6 +10,10 @@ const VALID_ENV = {
   SUPABASE_URL: 'http://127.0.0.1:54321',
   SUPABASE_ANON_KEY: 'test-anon-key',
   SUPABASE_SERVICE_ROLE_KEY: 'test-service-role-key',
+  WHATSAPP_VERIFY_TOKEN: 'test-wa-verify-token',
+  WHATSAPP_APP_SECRET: 'test-wa-app-secret',
+  WHATSAPP_ACCESS_TOKEN: 'test-wa-access-token',
+  WHATSAPP_PHONE_NUMBER_ID: '123456789012345',
 };
 
 describe('API environment configuration', () => {

@@ -1,0 +1,577 @@
+import crypto from 'node:crypto';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import dotenv from 'dotenv';
+import type { Pool } from 'pg';
+import request from 'supertest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createApp } from '../app.js';
+import { parseEnv, type ApiEnv } from '../config/env.js';
+import { checkDbConnection, createDbPool } from '../db/pool.js';
+import { createSupabaseAdminClient } from '../lib/supabase.js';
+import { createCustomerService } from '../modules/khata/customerService.js';
+import { createLedgerService } from '../modules/khata/ledgerService.js';
+import { createOnboardingService, phoneToInternalEmail } from '../modules/onboarding/service.js';
+import {
+  createInboundWhatsAppProcessor,
+  PENDING_ACTION_TTL_MS,
+} from '../modules/whatsapp/inboundProcessor.js';
+import { computeMetaSignature } from '../modules/whatsapp/signature.js';
+import type {
+  WhatsAppButton,
+  WhatsAppClient,
+  WhatsAppListOptions,
+} from '../modules/whatsapp/whatsappClient.js';
+import type { DbPoolLike } from '../services/auditLog.js';
+import { createMagicLinkService } from '../services/magicLink.js';
+
+const currentDir = path.dirname(fileURLToPath(import.meta.url));
+dotenv.config({
+  path: path.resolve(currentDir, '../../.env'),
+  quiet: true,
+} as Parameters<typeof dotenv.config>[0]);
+
+type RecordedOutbound =
+  | { kind: 'text'; to: string; body: string }
+  | { kind: 'buttons'; to: string; body: string; buttons: WhatsAppButton[] }
+  | { kind: 'list'; to: string; options: WhatsAppListOptions }
+  | { kind: 'template'; to: string; name: string };
+
+function createRecordingWhatsAppClient() {
+  const sent: RecordedOutbound[] = [];
+  const client: WhatsAppClient = {
+    async sendText(to, body) {
+      sent.push({ kind: 'text', to, body });
+    },
+    async sendButtons(to, body, buttons) {
+      sent.push({ kind: 'buttons', to, body, buttons });
+    },
+    async sendList(to, options) {
+      sent.push({ kind: 'list', to, options });
+    },
+    async sendTemplate(to, options) {
+      sent.push({ kind: 'template', to, name: options.name });
+    },
+  };
+  return { client, sent };
+}
+
+function buildWebhookBody(params: {
+  fromDigits: string;
+  messageId: string;
+  message: Record<string, unknown>;
+}): string {
+  return JSON.stringify({
+    object: 'whatsapp_business_account',
+    entry: [
+      {
+        id: 'waba-test',
+        changes: [
+          {
+            field: 'messages',
+            value: {
+              messaging_product: 'whatsapp',
+              messages: [
+                {
+                  from: params.fromDigits,
+                  id: params.messageId,
+                  timestamp: '1700000000',
+                  ...params.message,
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ],
+  });
+}
+
+describe('WhatsApp Cloud API webhook & end-to-end flow integration', () => {
+  let env: ApiEnv;
+  let pool: Pool;
+  let supabaseAdmin: SupabaseClient;
+
+  beforeAll(() => {
+    env = parseEnv({
+      ...process.env,
+      LOG_LEVEL: 'silent',
+      RATE_LIMIT_MAX_REQUESTS: '500',
+    });
+    pool = createDbPool(env);
+    supabaseAdmin = createSupabaseAdminClient(env);
+  });
+
+  afterAll(async () => {
+    if (pool) {
+      await pool.end();
+    }
+  });
+
+  it('handles GET verify challenge and rejects invalid POST signatures while accepting valid signatures', async () => {
+    const recorder = createRecordingWhatsAppClient();
+    let processorRef: ReturnType<typeof createInboundWhatsAppProcessor> | undefined;
+
+    const app = createApp({
+      env,
+      pool,
+      whatsappClient: recorder.client,
+      checkDb: () => checkDbConnection(pool),
+      onWebhookProcessorReady: (p) => {
+        processorRef = p;
+      },
+    });
+
+    const badVerify = await request(app)
+      .get('/api/webhooks/whatsapp')
+      .query({ 'hub.mode': 'subscribe', 'hub.verify_token': 'wrong', 'hub.challenge': 'ch123' });
+    expect(badVerify.status).toBe(403);
+
+    const okVerify = await request(app).get('/api/webhooks/whatsapp').query({
+      'hub.mode': 'subscribe',
+      'hub.verify_token': env.WHATSAPP_VERIFY_TOKEN,
+      'hub.challenge': 'ch123',
+    });
+    expect(okVerify.status).toBe(200);
+    expect(okVerify.text).toBe('ch123');
+
+    const rawPayload = buildWebhookBody({
+      fromDigits: '919900112233',
+      messageId: `wamid.sig.${crypto.randomUUID()}`,
+      message: { type: 'text', text: { body: 'Hi' } },
+    });
+
+    const invalidSigRes = await request(app)
+      .post('/api/webhooks/whatsapp')
+      .set('Content-Type', 'application/json')
+      .set('X-Hub-Signature-256', 'sha256=' + '0'.repeat(64))
+      .send(rawPayload);
+    expect(invalidSigRes.status).toBe(401);
+
+    const validSig = computeMetaSignature(Buffer.from(rawPayload, 'utf8'), env.WHATSAPP_APP_SECRET);
+    const validSigRes = await request(app)
+      .post('/api/webhooks/whatsapp')
+      .set('Content-Type', 'application/json')
+      .set('X-Hub-Signature-256', validSig)
+      .send(rawPayload);
+    expect(validSigRes.status).toBe(200);
+
+    await processorRef!.waitForIdle();
+    // Unknown number entered SPEC 02b onboarding
+    expect(recorder.sent[0]?.kind).toBe('text');
+    if (recorder.sent[0]?.kind === 'text') {
+      expect(recorder.sent[0].body).toContain('HisabAI mein aapka swagat');
+    }
+  });
+
+  it('deduplicates 3x identical webhook deliveries, handles audio/status, and expires pending confirmations after 5 minutes', async () => {
+    const suffix = crypto.randomBytes(4).toString('hex');
+    const phoneDigits = `9194${Math.floor(10000000 + Math.random() * 89999999)}`;
+    const phoneE164 = `+${phoneDigits}`;
+
+    const { data: userData } = await supabaseAdmin.auth.admin.createUser({
+      phone: phoneE164,
+      phone_confirm: true,
+      email: phoneToInternalEmail(phoneE164),
+      email_confirm: true,
+    });
+    const userId = userData.user!.id;
+    const bizId = crypto.randomUUID();
+
+    await pool.query(
+      `INSERT INTO public.users_profile (id, phone_e164, name, language)
+       VALUES ($1, $2, 'Shopkeeper 1', 'hinglish')`,
+      [userId, phoneE164],
+    );
+    await pool.query(
+      `INSERT INTO public.businesses (id, name, business_type, status)
+       VALUES ($1, $2, 'shopkeeper', 'trial')`,
+      [bizId, `Kirana ${suffix}`],
+    );
+    await pool.query(
+      `INSERT INTO public.business_members (business_id, user_id, role, status)
+       VALUES ($1, $2, 'owner', 'active')`,
+      [bizId, userId],
+    );
+
+    const customerService = createCustomerService(pool);
+    const customer = await customerService.create(
+      { businessId: bizId, actorId: userId, role: 'owner' },
+      { name: 'Ramesh' },
+    );
+
+    let fakeNow = new Date('2026-12-14T15:00:00.000Z');
+    const recorder = createRecordingWhatsAppClient();
+    let processorRef: ReturnType<typeof createInboundWhatsAppProcessor> | undefined;
+
+    const app = createApp({
+      env,
+      pool,
+      whatsappClient: recorder.client,
+      now: () => fakeNow,
+      onWebhookProcessorReady: (p) => {
+        processorRef = p;
+      },
+    });
+
+    async function deliverSigned(body: string) {
+      const sig = computeMetaSignature(Buffer.from(body, 'utf8'), env.WHATSAPP_APP_SECRET);
+      const res = await request(app)
+        .post('/api/webhooks/whatsapp')
+        .set('Content-Type', 'application/json')
+        .set('X-Hub-Signature-256', sig)
+        .send(body);
+      expect(res.status).toBe(200);
+      await processorRef!.waitForIdle();
+    }
+
+    // 1. Send "udhaar Ramesh 500" -> receives [Haan] [Nahi] buttons
+    await deliverSigned(
+      buildWebhookBody({
+        fromDigits: phoneDigits,
+        messageId: `wamid.udhaar.${suffix}`,
+        message: { type: 'text', text: { body: 'udhaar Ramesh 500' } },
+      }),
+    );
+    const confirmPrompt = recorder.sent.at(-1);
+    expect(confirmPrompt?.kind).toBe('buttons');
+    if (confirmPrompt?.kind === 'buttons') {
+      expect(confirmPrompt.buttons.map((b) => b.title)).toEqual(['Haan', 'Nahi']);
+    }
+
+    // 2. Deliver the exact same "Haan" webhook 3 times -> must create ONLY 1 transaction & 1 ledger row
+    const haanBody = buildWebhookBody({
+      fromDigits: phoneDigits,
+      messageId: `wamid.haan.dup.${suffix}`,
+      message: {
+        type: 'interactive',
+        interactive: {
+          type: 'button_reply',
+          button_reply: { id: 'confirm_yes', title: 'Haan' },
+        },
+      },
+    });
+    await deliverSigned(haanBody);
+    await deliverSigned(haanBody);
+    await deliverSigned(haanBody);
+
+    const txRows = await pool.query<{ count: string }>(
+      `SELECT count(*)::text AS count FROM public.transactions WHERE business_id = $1`,
+      [bizId],
+    );
+    expect(Number(txRows.rows[0]?.count)).toBe(1);
+
+    const updatedCustomer = await customerService.getById(bizId, customer.id);
+    expect(updatedCustomer.balance).toBe('500.00');
+
+    // 3. Test 5-minute expiry: start "jama Ramesh 200", advance > 5 minutes, then send "Haan"
+    await deliverSigned(
+      buildWebhookBody({
+        fromDigits: phoneDigits,
+        messageId: `wamid.jama.${suffix}`,
+        message: { type: 'text', text: { body: 'jama Ramesh 200' } },
+      }),
+    );
+
+    fakeNow = new Date(fakeNow.getTime() + PENDING_ACTION_TTL_MS + 5000);
+    await deliverSigned(
+      buildWebhookBody({
+        fromDigits: phoneDigits,
+        messageId: `wamid.haan.exp.${suffix}`,
+        message: { type: 'text', text: { body: 'Haan' } },
+      }),
+    );
+
+    const expiredReply = recorder.sent.at(-1);
+    expect(expiredReply?.kind).toBe('text');
+    if (expiredReply?.kind === 'text') {
+      expect(expiredReply.body.toLowerCase()).toContain('expire');
+    }
+
+    // Balance must still be 500.00 (expired Haan did nothing)
+    const afterExpiry = await customerService.getById(bizId, customer.id);
+    expect(afterExpiry.balance).toBe('500.00');
+
+    // 4. Audio message stores media reference and replies politely
+    await deliverSigned(
+      buildWebhookBody({
+        fromDigits: phoneDigits,
+        messageId: `wamid.audio.${suffix}`,
+        message: { type: 'audio', audio: { id: `media_${suffix}`, voice: true } },
+      }),
+    );
+    const audioDb = await pool.query<{ content_reference: string; processing_status: string }>(
+      `SELECT content_reference, processing_status::text
+       FROM public.whatsapp_messages
+       WHERE message_id = $1`,
+      [`wamid.audio.${suffix}`],
+    );
+    expect(audioDb.rows[0]).toEqual({
+      content_reference: `audio:media_${suffix}`,
+      processing_status: 'done',
+    });
+
+    // 5. Status callback is logged and creates no whatsapp_messages row
+    const statusBody = JSON.stringify({
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          id: 'waba-test',
+          changes: [
+            {
+              field: 'messages',
+              value: {
+                statuses: [
+                  {
+                    id: `wamid.status.${suffix}`,
+                    status: 'delivered',
+                    timestamp: '1700000010',
+                    recipient_id: phoneDigits,
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    });
+    await deliverSigned(statusBody);
+    const statusDb = await pool.query(
+      `SELECT id FROM public.whatsapp_messages WHERE message_id = $1`,
+      [`wamid.status.${suffix}`],
+    );
+    expect(statusDb.rows.length).toBe(0);
+  });
+
+  it('prompts multi-business users to choose a business and persists selection in conversation_state', async () => {
+    const phoneDigits = `9195${Math.floor(10000000 + Math.random() * 89999999)}`;
+    const phoneE164 = `+${phoneDigits}`;
+    const { data: userData } = await supabaseAdmin.auth.admin.createUser({
+      phone: phoneE164,
+      phone_confirm: true,
+      email: phoneToInternalEmail(phoneE164),
+      email_confirm: true,
+    });
+    const userId = userData.user!.id;
+    const biz1Id = crypto.randomUUID();
+    const biz2Id = crypto.randomUUID();
+
+    await pool.query(
+      `INSERT INTO public.users_profile (id, phone_e164, name, language)
+       VALUES ($1, $2, 'Multi Owner', 'hinglish')`,
+      [userId, phoneE164],
+    );
+    await pool.query(
+      `INSERT INTO public.businesses (id, name, business_type, status)
+       VALUES
+         ($1, 'Alpha Kirana', 'shopkeeper', 'trial'),
+         ($2, 'Beta Dairy', 'dairy', 'trial')`,
+      [biz1Id, biz2Id],
+    );
+    await pool.query(
+      `INSERT INTO public.business_members (business_id, user_id, role, status)
+       VALUES
+         ($1, $3, 'owner', 'active'),
+         ($2, $3, 'owner', 'active')`,
+      [biz1Id, biz2Id, userId],
+    );
+
+    const customerService = createCustomerService(pool);
+    await customerService.create(
+      { businessId: biz2Id, actorId: userId, role: 'owner' },
+      { name: 'Gopi' },
+    );
+
+    const recorder = createRecordingWhatsAppClient();
+    let processorRef: ReturnType<typeof createInboundWhatsAppProcessor> | undefined;
+    const app = createApp({
+      env,
+      pool,
+      whatsappClient: recorder.client,
+      onWebhookProcessorReady: (p) => {
+        processorRef = p;
+      },
+    });
+
+    async function sendSigned(messageId: string, message: Record<string, unknown>) {
+      const body = buildWebhookBody({ fromDigits: phoneDigits, messageId, message });
+      const sig = computeMetaSignature(Buffer.from(body, 'utf8'), env.WHATSAPP_APP_SECRET);
+      const res = await request(app)
+        .post('/api/webhooks/whatsapp')
+        .set('Content-Type', 'application/json')
+        .set('X-Hub-Signature-256', sig)
+        .send(body);
+      expect(res.status).toBe(200);
+      await processorRef!.waitForIdle();
+    }
+
+    // 1. First message asks which business
+    await sendSigned(`wamid.m1.${crypto.randomUUID()}`, { type: 'text', text: { body: 'hisab' } });
+    const listMsg = recorder.sent.at(-1);
+    expect(listMsg?.kind).toBe('list');
+    if (listMsg?.kind === 'list') {
+      expect(listMsg.options.rows.map((r) => r.id)).toEqual([`biz:${biz1Id}`, `biz:${biz2Id}`]);
+    }
+
+    // 2. User selects Beta Dairy (biz2)
+    await sendSigned(`wamid.m2.${crypto.randomUUID()}`, {
+      type: 'interactive',
+      interactive: {
+        type: 'list_reply',
+        list_reply: { id: `biz:${biz2Id}`, title: 'Beta Dairy' },
+      },
+    });
+
+    // 3. Subsequent message stays in Beta Dairy and finds Gopi
+    await sendSigned(`wamid.m3.${crypto.randomUUID()}`, {
+      type: 'text',
+      text: { body: 'udhaar Gopi 1500' },
+    });
+    const confirmMsg = recorder.sent.at(-1);
+    expect(confirmMsg?.kind).toBe('buttons');
+    if (confirmMsg?.kind === 'buttons') {
+      expect(confirmMsg.body).toContain('Beta Dairy');
+      expect(confirmMsg.body).toContain('₹1,500');
+    }
+  });
+
+  it('sends friendly failure message and creates zero ledger rows when DB transaction fails on confirmation', async () => {
+    const phoneDigits = `9196${Math.floor(10000000 + Math.random() * 89999999)}`;
+    const phoneE164 = `+${phoneDigits}`;
+    const { data: userData } = await supabaseAdmin.auth.admin.createUser({
+      phone: phoneE164,
+      phone_confirm: true,
+      email: phoneToInternalEmail(phoneE164),
+      email_confirm: true,
+    });
+    const userId = userData.user!.id;
+    const bizId = crypto.randomUUID();
+
+    await pool.query(
+      `INSERT INTO public.users_profile (id, phone_e164, name, language)
+       VALUES ($1, $2, 'Fail Owner', 'hinglish')`,
+      [userId, phoneE164],
+    );
+    await pool.query(
+      `INSERT INTO public.businesses (id, name, business_type, status)
+       VALUES ($1, 'Fail Test Kirana', 'shopkeeper', 'trial')`,
+      [bizId],
+    );
+    await pool.query(
+      `INSERT INTO public.business_members (business_id, user_id, role, status)
+       VALUES ($1, $2, 'owner', 'active')`,
+      [bizId, userId],
+    );
+
+    const customerService = createCustomerService(pool);
+    const customer = await customerService.create(
+      { businessId: bizId, actorId: userId, role: 'owner' },
+      { name: 'Kishan' },
+    );
+
+    // Force DB failure when ledgerService tries to write transactions
+    const failingPool: DbPoolLike = {
+      query: pool.query.bind(pool),
+      async connect() {
+        const client = await pool.connect();
+        const origQuery = client.query.bind(client);
+        return new Proxy(client, {
+          get(target, prop, receiver) {
+            if (prop === 'query') {
+              return (sql: string, values?: unknown[]) => {
+                if (typeof sql === 'string' && sql.includes('INSERT INTO public.transactions')) {
+                  return Promise.reject(new Error('Simulated DB write failure'));
+                }
+                return origQuery(sql, values);
+              };
+            }
+            return Reflect.get(target, prop, receiver);
+          },
+        });
+      },
+    };
+
+    const recorder = createRecordingWhatsAppClient();
+    const magicLinkService = createMagicLinkService({ env, pool, supabaseAdmin });
+    const onboardingService = createOnboardingService({
+      pool,
+      supabaseAdmin,
+      createMagicLink: magicLinkService.createMagicLink,
+    });
+    const ledgerService = createLedgerService({ pool: failingPool });
+    const processor = createInboundWhatsAppProcessor({
+      pool,
+      whatsappClient: recorder.client,
+      onboardingService,
+      customerService,
+      ledgerService,
+    });
+
+    await processor.processWebhookPayload({
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          changes: [
+            {
+              field: 'messages',
+              value: {
+                messages: [
+                  {
+                    from: phoneDigits,
+                    id: `wamid.fail.1.${crypto.randomUUID()}`,
+                    type: 'text',
+                    text: { body: 'udhaar Kishan 400' },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    });
+
+    const failMsgId = `wamid.fail.2.${crypto.randomUUID()}`;
+    await processor.processWebhookPayload({
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          changes: [
+            {
+              field: 'messages',
+              value: {
+                messages: [
+                  {
+                    from: phoneDigits,
+                    id: failMsgId,
+                    type: 'text',
+                    text: { body: 'Haan' },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    });
+
+    const lastReply = recorder.sent.at(-1);
+    expect(lastReply?.kind).toBe('text');
+    if (lastReply?.kind === 'text') {
+      expect(lastReply.body).toContain('Maaf kijiye');
+      expect(lastReply.body).not.toContain('Done!');
+    }
+
+    const ledgerRes = await pool.query(
+      `SELECT id FROM public.ledger_entries WHERE business_id = $1 AND customer_id = $2`,
+      [bizId, customer.id],
+    );
+    expect(ledgerRes.rows.length).toBe(0);
+
+    const msgStatusRes = await pool.query<{ processing_status: string }>(
+      `SELECT processing_status::text FROM public.whatsapp_messages WHERE message_id = $1`,
+      [failMsgId],
+    );
+    expect(msgStatusRes.rows[0]?.processing_status).toBe('failed');
+  });
+});
