@@ -788,4 +788,46 @@ describe('PostgreSQL RLS & append-only audit_logs integration', () => {
     });
     expect(directMilkInsert.error).not.toBeNull();
   });
+
+  it('enforces tenant isolation and write protection on plans, subscriptions, and usage_counters', async () => {
+    await pool.query(
+      `INSERT INTO public.subscriptions (business_id, plan_id, status, expires_at)
+       VALUES
+         ($1, 'trial', 'trialing', now() + interval '14 days'),
+         ($2, 'starter', 'active', now() + interval '30 days')
+       ON CONFLICT (business_id) DO NOTHING`,
+      [businessAId, businessBId],
+    );
+
+    await pool.query(
+      `INSERT INTO public.usage_counters (business_id, period_month, whatsapp_messages_count, ai_requests_count)
+       VALUES ($1, '2026-12', 12, 8), ($2, '2026-12', 44, 30)
+       ON CONFLICT (business_id, period_month) DO NOTHING`,
+      [businessAId, businessBId],
+    );
+
+    const plansRes = await userA.client.from('plans').select('id');
+    expect(plansRes.error).toBeNull();
+    expect((plansRes.data ?? []).length).toBeGreaterThanOrEqual(4);
+
+    const subsRes = await userA.client.from('subscriptions').select('business_id');
+    expect(subsRes.error).toBeNull();
+    expect(subsRes.data).toEqual([{ business_id: businessAId }]);
+
+    const usageRes = await userA.client.from('usage_counters').select('business_id');
+    expect(usageRes.error).toBeNull();
+    expect(usageRes.data).toEqual([{ business_id: businessAId }]);
+
+    const anonSubs = await anonClient.from('subscriptions').select('*');
+    expect(anonSubs.data).toBeNull();
+    expect(anonSubs.error).not.toBeNull();
+
+    const directSubInsert = await userA.client.from('subscriptions').upsert({
+      business_id: businessAId,
+      plan_id: 'growth',
+      status: 'active',
+      expires_at: '2027-01-01T00:00:00Z',
+    });
+    expect(directSubInsert.error).not.toBeNull();
+  });
 });
