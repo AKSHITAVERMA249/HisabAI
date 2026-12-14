@@ -276,6 +276,87 @@ describe('PostgreSQL RLS & append-only audit_logs integration', () => {
     expect(authInsertMagic.error).not.toBeNull();
   });
 
+  it('enforces tenant RLS isolation on customers, transactions, ledger_entries, and customer_balances', async () => {
+    const custAId = crypto.randomUUID();
+    const custBId = crypto.randomUUID();
+    const txAId = crypto.randomUUID();
+    const txBId = crypto.randomUUID();
+
+    await pool.query(
+      `INSERT INTO public.customers (id, business_id, name, name_normalized)
+       VALUES
+         ($1, $2, 'RLS Cust A', 'rls cust a'),
+         ($3, $4, 'RLS Cust B', 'rls cust b')`,
+      [custAId, businessAId, custBId, businessBId],
+    );
+
+    await pool.query(
+      `INSERT INTO public.transactions (id, business_id, customer_id, transaction_type, amount, idempotency_key, created_by)
+       VALUES
+         ($1, $2, $3, 'CREDIT', 100.00, $4, $5),
+         ($6, $7, $8, 'CREDIT', 200.00, $9, $10)`,
+      [
+        txAId,
+        businessAId,
+        custAId,
+        `rls-tx-a-${runSuffix}`,
+        userA.id,
+        txBId,
+        businessBId,
+        custBId,
+        `rls-tx-b-${runSuffix}`,
+        userB.id,
+      ],
+    );
+
+    await pool.query(
+      `INSERT INTO public.ledger_entries (business_id, customer_id, transaction_id, entry_type, amount)
+       VALUES
+         ($1, $2, $3, 'CREDIT', 100.00),
+         ($4, $5, $6, 'CREDIT', 200.00)`,
+      [businessAId, custAId, txAId, businessBId, custBId, txBId],
+    );
+
+    // User A sees only Business A khata rows
+    const custRes = await userA.client.from('customers').select('id').in('id', [custAId, custBId]);
+    expect(custRes.error).toBeNull();
+    expect(custRes.data?.map((r) => r.id)).toEqual([custAId]);
+
+    const txRes = await userA.client.from('transactions').select('id').in('id', [txAId, txBId]);
+    expect(txRes.error).toBeNull();
+    expect(txRes.data?.map((r) => r.id)).toEqual([txAId]);
+
+    const leRes = await userA.client
+      .from('ledger_entries')
+      .select('transaction_id')
+      .in('transaction_id', [txAId, txBId]);
+    expect(leRes.error).toBeNull();
+    expect(leRes.data?.map((r) => r.transaction_id)).toEqual([txAId]);
+
+    const balRes = await userA.client
+      .from('customer_balances')
+      .select('customer_id, balance')
+      .in('customer_id', [custAId, custBId]);
+    expect(balRes.error).toBeNull();
+    expect(balRes.data?.length).toBe(1);
+    expect(balRes.data?.[0]?.customer_id).toBe(custAId);
+
+    // Anon cannot read any khata table or view
+    for (const table of ['customers', 'transactions', 'ledger_entries', 'customer_balances']) {
+      const anonRes = await anonClient.from(table).select('*');
+      expect(anonRes.data).toBeNull();
+      expect(anonRes.error).not.toBeNull();
+    }
+
+    // Authenticated client cannot insert into customers/transactions/ledger_entries directly
+    const clientInsert = await userA.client.from('customers').insert({
+      business_id: businessAId,
+      name: 'Client Bypass',
+      name_normalized: 'client bypass',
+    });
+    expect(clientInsert.error).not.toBeNull();
+  });
+
   it('blocks client INSERT/UPDATE/DELETE on businesses, business_members, and audit_logs, and allows only own users_profile UPDATE', async () => {
     const bizInsert = await userA.client
       .from('businesses')
