@@ -63,6 +63,11 @@ const rawApiEnvSchema = z.object({
   WHATSAPP_PHONE_NUMBER_ID: z.string().min(1),
   WHATSAPP_API_VERSION: z.string().min(1).default('v21.0'),
   WHATSAPP_API_BASE_URL: z.string().url().default('https://graph.facebook.com'),
+  GEMINI_API_KEY: z.string().min(1),
+  GEMINI_MODEL: z.string().min(1).default('gemini-2.5-flash'),
+  GEMINI_API_BASE_URL: z.string().url().default('https://generativelanguage.googleapis.com'),
+  AI_CONFIDENCE_THRESHOLD: z.coerce.number().min(0).max(1).default(0.7),
+  LARGE_AMOUNT_CONFIRM_THRESHOLD_INR: z.coerce.number().int().positive().default(10_000),
   DATABASE_URL: z.string().url(),
   SUPABASE_URL: z.string().url(),
   SUPABASE_ANON_KEY: z.string().min(1),
@@ -89,6 +94,11 @@ export interface ApiEnv {
   WHATSAPP_PHONE_NUMBER_ID: string;
   WHATSAPP_API_VERSION: string;
   WHATSAPP_API_BASE_URL: string;
+  GEMINI_API_KEY: string;
+  GEMINI_MODEL: string;
+  GEMINI_API_BASE_URL: string;
+  AI_CONFIDENCE_THRESHOLD: number;
+  LARGE_AMOUNT_CONFIRM_THRESHOLD_INR: number;
   DATABASE_URL: string;
   SUPABASE_URL: string;
   SUPABASE_ANON_KEY: string;
@@ -117,6 +127,11 @@ export function parseEnv(raw: Record<string, string | undefined>): ApiEnv {
     WHATSAPP_PHONE_NUMBER_ID: parsed.WHATSAPP_PHONE_NUMBER_ID,
     WHATSAPP_API_VERSION: parsed.WHATSAPP_API_VERSION,
     WHATSAPP_API_BASE_URL: parsed.WHATSAPP_API_BASE_URL.replace(/\/+$/, ''),
+    GEMINI_API_KEY: parsed.GEMINI_API_KEY,
+    GEMINI_MODEL: parsed.GEMINI_MODEL,
+    GEMINI_API_BASE_URL: parsed.GEMINI_API_BASE_URL.replace(/\/+$/, ''),
+    AI_CONFIDENCE_THRESHOLD: parsed.AI_CONFIDENCE_THRESHOLD,
+    LARGE_AMOUNT_CONFIRM_THRESHOLD_INR: parsed.LARGE_AMOUNT_CONFIRM_THRESHOLD_INR,
     DATABASE_URL: parsed.DATABASE_URL,
     SUPABASE_URL: parsed.SUPABASE_URL,
     SUPABASE_ANON_KEY: parsed.SUPABASE_ANON_KEY,

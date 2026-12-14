@@ -52,6 +52,7 @@ jobs:
             echo "WHATSAPP_APP_SECRET=hisabai-ci-app-secret"
             echo "WHATSAPP_ACCESS_TOKEN=hisabai-ci-access-token"
             echo "WHATSAPP_PHONE_NUMBER_ID=123456789012345"
+            echo "GEMINI_API_KEY=hisabai-ci-gemini-key"
           } >> "$GITHUB_ENV"
 
       - name: Lint
