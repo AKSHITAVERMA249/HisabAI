@@ -882,4 +882,69 @@ describe('WhatsApp Cloud API webhook & end-to-end flow integration', () => {
       expect(thirdReply.body).toContain(`${env.API_PUBLIC_URL}/api/auth/magic-link/`);
     }
   });
+
+  it('supports voice notes during onboarding by transcribing shop name before falling back', async () => {
+    const phoneDigits = `9197${Math.floor(10000000 + Math.random() * 89999999)}`;
+    const recorder = createRecordingWhatsAppClient();
+    let processorRef: ReturnType<typeof createInboundWhatsAppProcessor> | undefined;
+
+    const voiceMap: Record<string, string> = {
+      'voice-onboard-1': 'Swastik Kirana',
+      'voice-onboard-2': 'Kirana',
+      'voice-onboard-3': 'skip',
+    };
+    const mediaClient: WhatsAppMediaClient = {
+      async downloadMedia(mediaId) {
+        return { buffer: Buffer.from(mediaId, 'utf8'), mimeType: 'audio/ogg' };
+      },
+    };
+    const aiProvider: AIProvider = {
+      ...createTestAIProvider(),
+      async transcribe(audio) {
+        return voiceMap[audio.audioBuffer.toString('utf8')] ?? '';
+      },
+    };
+
+    const app = createApp({
+      env,
+      pool,
+      whatsappClient: recorder.client,
+      aiProvider,
+      mediaClient,
+      onWebhookProcessorReady: (p) => {
+        processorRef = p;
+      },
+    });
+
+    async function sendSigned(message: Record<string, unknown>) {
+      const body = buildWebhookBody({
+        fromDigits: phoneDigits,
+        messageId: `wamid.vonboard.${crypto.randomUUID()}`,
+        message,
+      });
+      const sig = computeMetaSignature(Buffer.from(body, 'utf8'), env.WHATSAPP_APP_SECRET);
+      const res = await request(app)
+        .post('/api/webhooks/whatsapp')
+        .set('Content-Type', 'application/json')
+        .set('X-Hub-Signature-256', sig)
+        .send(body);
+      expect(res.status).toBe(200);
+      await processorRef!.waitForIdle();
+    }
+
+    await sendSigned({ type: 'text', text: { body: 'Namaste' } });
+    await sendSigned({ type: 'audio', audio: { id: 'voice-onboard-1', voice: true } });
+    const askType = recorder.sent.at(-1);
+    expect(askType?.kind).toBe('buttons');
+
+    await sendSigned({ type: 'audio', audio: { id: 'voice-onboard-2', voice: true } });
+    await sendSigned({ type: 'audio', audio: { id: 'voice-onboard-3', voice: true } });
+
+    const completed = recorder.sent.at(-1);
+    expect(completed?.kind).toBe('text');
+    if (completed?.kind === 'text') {
+      expect(completed.body).toContain('Swastik Kirana');
+      expect(completed.body).toContain('/api/auth/magic-link/');
+    }
+  });
 });

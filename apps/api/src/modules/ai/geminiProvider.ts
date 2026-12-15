@@ -85,6 +85,9 @@ const GEMINI_INTENT_RESPONSE_SCHEMA = {
         type: 'OBJECT',
         properties: {
           customer_name: { type: 'STRING', nullable: true },
+          amount: { type: 'NUMBER', nullable: true },
+          transaction_type: { type: 'STRING', enum: ['CREDIT', 'PAYMENT', 'SALE'], nullable: true },
+          description: { type: 'STRING', nullable: true },
           quantity_litres: { type: 'NUMBER', nullable: true },
           session: { type: 'STRING', enum: ['morning', 'evening'], nullable: true },
           fat: { type: 'NUMBER', nullable: true },

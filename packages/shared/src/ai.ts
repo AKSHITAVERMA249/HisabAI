@@ -34,6 +34,13 @@ export const UpdateCustomerIntentSchema = z.object({
   clarification_question: ClarificationQuestionSchema,
 });
 
+export const PhotoKhataEntrySchema = z.object({
+  customer_name: NullableStringSchema,
+  amount: OptionalAmountSchema,
+  transaction_type: z.enum(['CREDIT', 'PAYMENT', 'SALE']).default('CREDIT'),
+  description: NullableStringSchema,
+});
+
 export const AddTransactionIntentSchema = z.object({
   intent: z.literal('add_transaction'),
   customer_name: NullableStringSchema,
@@ -41,6 +48,7 @@ export const AddTransactionIntentSchema = z.object({
   transaction_type: z.enum(['CREDIT', 'SALE', 'ADJUSTMENT']).default('CREDIT'),
   currency: z.literal('INR').default('INR'),
   description: NullableStringSchema,
+  entries: z.array(PhotoKhataEntrySchema).optional(),
   confidence: ConfidenceSchema,
   requires_confirmation: z.boolean().default(true),
   missing_fields: MissingFieldsSchema,
@@ -53,6 +61,7 @@ export const RecordPaymentIntentSchema = z.object({
   amount: OptionalAmountSchema,
   currency: z.literal('INR').default('INR'),
   description: NullableStringSchema,
+  entries: z.array(PhotoKhataEntrySchema).optional(),
   confidence: ConfidenceSchema,
   requires_confirmation: z.boolean().default(true),
   missing_fields: MissingFieldsSchema,
@@ -169,13 +178,6 @@ export const IntentResultSchema = z.discriminatedUnion('intent', [
 
 export type IntentName = IntentResult['intent'];
 export type IntentResult = z.infer<typeof IntentResultSchema>;
-
-export const PhotoKhataEntrySchema = z.object({
-  customer_name: NullableStringSchema,
-  amount: OptionalAmountSchema,
-  transaction_type: z.enum(['CREDIT', 'PAYMENT', 'SALE']).default('CREDIT'),
-  description: NullableStringSchema,
-});
 
 export const PhotoKhataResultSchema = z.object({
   entries: z.array(PhotoKhataEntrySchema).max(20).default([]),

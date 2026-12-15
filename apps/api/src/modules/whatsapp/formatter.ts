@@ -373,6 +373,7 @@ export const WHATSAPP_MESSAGES = {
 
   confirmPhotoEntries(params: {
     businessName: string;
+    source?: 'photo' | 'message';
     items: Array<{
       customerName: string | null;
       createCustomer: boolean;
@@ -393,12 +394,9 @@ export const WHATSAPP_MESSAGES = {
       const note = item.description ? ` (${item.description})` : '';
       return `${idx + 1}. ${target}: ${formatInrAmount(item.amount)} ${labelMap[item.actionType]}${note}`;
     });
-    return [
-      `*${params.businessName}* — Photo se yeh hisab mila:`,
-      ...lines,
-      '',
-      'Save karun?',
-    ].join('\n');
+    const header =
+      params.source === 'message' ? 'Yeh hisab entries mili:' : 'Photo se yeh hisab mila:';
+    return [`*${params.businessName}* — ${header}`, ...lines, '', 'Save karun?'].join('\n');
   },
 
   photoEntriesSaved(

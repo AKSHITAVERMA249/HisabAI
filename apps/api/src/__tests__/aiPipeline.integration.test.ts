@@ -661,4 +661,90 @@ describe('SPEC 05 AI intent pipeline, voice notes, prompt-injection & outage int
     );
     expect(logRes.rows.length).toBeGreaterThanOrEqual(0);
   });
+
+  it('extracts multiple khata entries from one text/voice message and commits all atomically on [Haan]', async () => {
+    const { phoneDigits, userId, bizId, ramesh, customerService } =
+      await seedMerchantWithCustomers();
+    const suresh = await customerService.create(
+      { businessId: bizId, actorId: userId, role: 'owner' },
+      { name: 'Suresh' },
+    );
+
+    const recorder = createRecorderClient();
+    let processorRef: ReturnType<typeof createInboundWhatsAppProcessor> | undefined;
+    const stubProvider: AIProvider = {
+      async extractIntent(): Promise<IntentResult> {
+        return {
+          intent: 'add_transaction',
+          transaction_type: 'CREDIT',
+          currency: 'INR',
+          entries: [
+            { customer_name: 'Ramesh', amount: 500, transaction_type: 'CREDIT' },
+            { customer_name: 'Suresh', amount: 300, transaction_type: 'PAYMENT' },
+          ],
+          confidence: 0.94,
+          requires_confirmation: true,
+        };
+      },
+      async transcribe(): Promise<string> {
+        return 'Ramesh ko 500 udhaar aur Suresh ne 300 jama kiye';
+      },
+    };
+
+    const app = createApp({
+      env,
+      pool,
+      whatsappClient: recorder.client,
+      aiProvider: stubProvider,
+      onWebhookProcessorReady: (p) => {
+        processorRef = p;
+      },
+    });
+
+    const msgReq = buildSignedWebhookRequest({
+      appSecret: env.WHATSAPP_APP_SECRET,
+      fromDigits: phoneDigits,
+      messageId: `wamid.multi.text.${crypto.randomUUID()}`,
+      message: {
+        type: 'text',
+        text: { body: 'Ramesh ko 500 udhaar aur Suresh ne 300 jama kiye' },
+      },
+    });
+    await request(app)
+      .post('/api/webhooks/whatsapp')
+      .set('Content-Type', 'application/json')
+      .set('X-Hub-Signature-256', msgReq.sig)
+      .send(msgReq.rawBody);
+    await processorRef!.waitForIdle();
+
+    const confirmMsg = recorder.sent.at(-1);
+    expect(confirmMsg?.kind).toBe('buttons');
+    if (confirmMsg?.kind === 'buttons') {
+      expect(confirmMsg.body).toContain('Yeh hisab entries mili:');
+      expect(confirmMsg.body).toContain('Ramesh: ₹500 udhaar');
+      expect(confirmMsg.body).toContain('Suresh: ₹300 jama');
+    }
+
+    const yesReq = buildSignedWebhookRequest({
+      appSecret: env.WHATSAPP_APP_SECRET,
+      fromDigits: phoneDigits,
+      messageId: `wamid.multi.yes.${crypto.randomUUID()}`,
+      message: {
+        type: 'interactive',
+        interactive: {
+          type: 'button_reply',
+          button_reply: { id: 'confirm_yes', title: 'Haan' },
+        },
+      },
+    });
+    await request(app)
+      .post('/api/webhooks/whatsapp')
+      .set('Content-Type', 'application/json')
+      .set('X-Hub-Signature-256', yesReq.sig)
+      .send(yesReq.rawBody);
+    await processorRef!.waitForIdle();
+
+    expect((await customerService.getById(bizId, ramesh.id)).balance).toBe('500.00');
+    expect((await customerService.getById(bizId, suresh.id)).balance).toBe('-300.00');
+  });
 });

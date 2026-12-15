@@ -482,6 +482,236 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
     };
   }
 
+  async function fetchCandidateCustomerNames(businessId: string): Promise<string[]> {
+    // Order by most recently active customers so >200-customer shops keep active names in AI context.
+    const namesRes = await pool.query<{ name: string }>(
+      `SELECT c.name
+       FROM public.customers c
+       LEFT JOIN public.transactions t
+         ON t.business_id = c.business_id
+        AND t.customer_id = c.id
+       WHERE c.business_id = $1
+         AND c.archived_at IS NULL
+       GROUP BY c.id, c.name, c.created_at
+       ORDER BY MAX(t.created_at) DESC NULLS LAST, c.created_at DESC
+       LIMIT 200`,
+      [businessId],
+    );
+    return namesRes.rows.map((r) => r.name);
+  }
+
+  async function consumeAiQuotaIfEnabled(
+    businessId: string,
+    senderPhone: string,
+    messageId: string,
+  ): Promise<{ blocked: boolean; softWarning: string | null }> {
+    if (!subscriptionService) {
+      return { blocked: false, softWarning: null };
+    }
+    const aiQuota = await subscriptionService.consumeQuota(businessId, 'ai_requests');
+    if (aiQuota.blocked100) {
+      await whatsappClient.sendText(
+        senderPhone,
+        WHATSAPP_MESSAGES.usageBlocked100('ai_requests', aiQuota.limit),
+      );
+      await markMessageStatus(messageId, 'done', { businessId });
+      return { blocked: true, softWarning: null };
+    }
+    const softWarning = aiQuota.warning80Triggered
+      ? WHATSAPP_MESSAGES.usageSoftWarning80('ai_requests', aiQuota.current, aiQuota.limit)
+      : null;
+    return { blocked: false, softWarning };
+  }
+
+  async function resolveAndPromptMultiKhataEntries(params: {
+    senderPhone: string;
+    messageId: string;
+    activeBusiness: MemberBusinessRow;
+    source: 'photo' | 'message';
+    entries: Array<{
+      customer_name?: string | null;
+      amount?: number | string | null;
+      transaction_type: 'CREDIT' | 'PAYMENT' | 'SALE';
+      description?: string | null;
+    }>;
+    fallbackText: string;
+    voiceTranscript?: string | null;
+    now: Date;
+  }): Promise<boolean> {
+    const {
+      senderPhone,
+      messageId,
+      activeBusiness,
+      source,
+      entries,
+      fallbackText,
+      voiceTranscript = null,
+      now,
+    } = params;
+    const candidateEntries = entries.slice(0, 10);
+    const resolvedEntries: Array<{
+      transaction_type: 'CREDIT' | 'PAYMENT' | 'SALE';
+      customer_id: string | null;
+      customer_name: string | null;
+      create_customer: boolean;
+      amount: string;
+      description: string | null;
+      idempotency_key: string;
+    }> = [];
+    const newCustomerNames = new Set<string>();
+
+    for (let idx = 0; idx < candidateEntries.length; idx += 1) {
+      const item = candidateEntries[idx]!;
+      const checkedAmount = validateBackendAmount(item.amount);
+      if (!checkedAmount) {
+        continue;
+      }
+
+      const rawName = item.customer_name?.trim() ?? null;
+      if (item.transaction_type !== 'SALE' && !rawName) {
+        continue;
+      }
+
+      if (item.transaction_type === 'SALE' && !rawName) {
+        resolvedEntries.push({
+          transaction_type: 'SALE',
+          customer_id: null,
+          customer_name: null,
+          create_customer: false,
+          amount: checkedAmount.formatted,
+          description: item.description?.trim() ?? null,
+          idempotency_key: `wa:${messageId}:${source}:${idx}`,
+        });
+        continue;
+      }
+
+      const matches = await customerService.search(activeBusiness.business_id, { q: rawName! });
+      if (matches.length > 1) {
+        if (candidateEntries.length === 1) {
+          if (subscriptionService) {
+            const decision = await subscriptionService.checkEntitlement(
+              activeBusiness.business_id,
+              { kind: 'write' },
+            );
+            if (!decision.allowed) {
+              await whatsappClient.sendText(
+                senderPhone,
+                WHATSAPP_MESSAGES.subscriptionExpiredWriteBlocked(activeBusiness.business_name),
+              );
+              return false;
+            }
+          }
+          const candidates = matches.slice(0, 10).map((m) => ({ id: m.id, name: m.name }));
+          const actionTypeForList: 'CREDIT' | 'PAYMENT' =
+            item.transaction_type === 'PAYMENT' ? 'PAYMENT' : 'CREDIT';
+          await upsertConversationState(
+            senderPhone,
+            activeBusiness.business_id,
+            {
+              kind: 'select_customer',
+              next_kind: 'tx',
+              transaction_type: actionTypeForList,
+              business_id: activeBusiness.business_id,
+              amount: checkedAmount.formatted,
+              description: item.description?.trim() ?? null,
+              idempotency_key: `wa:${messageId}:${source}:0`,
+              candidates,
+            },
+            new Date(now.getTime() + PENDING_ACTION_TTL_MS),
+          );
+          await whatsappClient.sendList(senderPhone, {
+            body: WHATSAPP_MESSAGES.selectCustomerForAction({
+              actionLabel: `${formatInrAmount(checkedAmount.formatted)} ${actionTypeForList === 'CREDIT' ? 'udhaar' : 'jama'}`,
+              query: rawName!,
+            }),
+            buttonText: 'Customer Chunein',
+            sectionTitle: 'Matching Customers',
+            rows: candidates.map((c) => ({ id: `cust:${c.id}`, title: c.name })),
+          });
+          return true;
+        }
+
+        await whatsappClient.sendText(
+          senderPhone,
+          `"${rawName}" naam ke ${matches.length} customers hain (${matches.map((m) => m.name).join(', ')}). Kripya poora naam likh kar dubara bhejein.`,
+        );
+        return false;
+      }
+
+      if (matches.length === 1 && matches[0]) {
+        resolvedEntries.push({
+          transaction_type: item.transaction_type,
+          customer_id: matches[0].id,
+          customer_name: matches[0].name,
+          create_customer: false,
+          amount: checkedAmount.formatted,
+          description: item.description?.trim() ?? null,
+          idempotency_key: `wa:${messageId}:${source}:${idx}`,
+        });
+      } else {
+        const normKey = rawName!.toLowerCase();
+        const isNew = !newCustomerNames.has(normKey);
+        newCustomerNames.add(normKey);
+        resolvedEntries.push({
+          transaction_type: item.transaction_type,
+          customer_id: null,
+          customer_name: rawName!,
+          create_customer: isNew,
+          amount: checkedAmount.formatted,
+          description: item.description?.trim() ?? null,
+          idempotency_key: `wa:${messageId}:${source}:${idx}`,
+        });
+      }
+    }
+
+    if (resolvedEntries.length === 0) {
+      await whatsappClient.sendText(senderPhone, fallbackText);
+      return false;
+    }
+
+    if (subscriptionService) {
+      const decision = await subscriptionService.checkEntitlement(activeBusiness.business_id, {
+        kind: resolvedEntries.some((e) => e.create_customer) ? 'create_customer' : 'write',
+      });
+      if (!decision.allowed) {
+        const blockMsg =
+          decision.reason === 'CUSTOMER_LIMIT_REACHED'
+            ? WHATSAPP_MESSAGES.customerLimitReached(decision.subscription.limits.customers)
+            : WHATSAPP_MESSAGES.subscriptionExpiredWriteBlocked(activeBusiness.business_name);
+        await whatsappClient.sendText(senderPhone, blockMsg);
+        return false;
+      }
+    }
+
+    await upsertConversationState(
+      senderPhone,
+      activeBusiness.business_id,
+      {
+        kind: 'confirm_photo_entries',
+        business_id: activeBusiness.business_id,
+        entries: resolvedEntries,
+      },
+      new Date(now.getTime() + PENDING_ACTION_TTL_MS),
+    );
+
+    await sendConfirmWithOptionalTranscript(
+      senderPhone,
+      WHATSAPP_MESSAGES.confirmPhotoEntries({
+        businessName: activeBusiness.business_name,
+        source,
+        items: resolvedEntries.map((entry) => ({
+          customerName: entry.customer_name,
+          createCustomer: entry.create_customer,
+          actionType: entry.transaction_type,
+          amount: entry.amount,
+          description: entry.description,
+        })),
+      }),
+      voiceTranscript,
+    );
+    return true;
+  }
+
   async function sendConfirmWithOptionalTranscript(
     phoneE164: string,
     promptBody: string,
@@ -1333,6 +1563,26 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
 
       case 'add_transaction':
       case 'record_payment': {
+        if (intentResult.entries && intentResult.entries.length > 0) {
+          const normalizedEntries = intentResult.entries.map((entry) => ({
+            ...entry,
+            transaction_type:
+              intentResult.intent === 'record_payment' ? 'PAYMENT' : entry.transaction_type,
+          }));
+          await resolveAndPromptMultiKhataEntries({
+            senderPhone,
+            messageId,
+            activeBusiness,
+            source: 'message',
+            entries: normalizedEntries,
+            fallbackText:
+              intentResult.clarification_question ?? WHATSAPP_MESSAGES.lowConfidenceClarification(),
+            voiceTranscript,
+            now,
+          });
+          return;
+        }
+
         const txType =
           intentResult.intent === 'record_payment' ? 'PAYMENT' : intentResult.transaction_type;
 
@@ -1586,7 +1836,32 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
         extracted.kind === 'text' && extracted.value.trim().toLowerCase() === 'naya business';
 
       if (memberships.length === 0 || isNayaBusinessCmd || additionalSessionRes.rows.length > 0) {
-        if (extracted.kind === 'audio' || extracted.kind === 'image') {
+        let onboardingKind: 'text' | 'button' = extracted.kind === 'text' ? 'text' : 'button';
+        let onboardingValue =
+          extracted.kind === 'text' || extracted.kind === 'button' || extracted.kind === 'list'
+            ? extracted.value
+            : '';
+
+        if (extracted.kind === 'audio' && mediaClient) {
+          try {
+            const downloaded = await mediaClient.downloadMedia(extracted.mediaId);
+            const transcript = await aiProvider.transcribe({
+              audioBuffer: downloaded.buffer,
+              mimeType: downloaded.mimeType,
+            });
+            if (transcript.trim()) {
+              onboardingKind = 'text';
+              onboardingValue = transcript.trim();
+            }
+          } catch (voiceOnboardErr) {
+            logger?.warn(
+              { err: voiceOnboardErr, messageId: msg.id },
+              'Voice onboarding transcription failed',
+            );
+          }
+        }
+
+        if (!onboardingValue.trim() || extracted.kind === 'image') {
           await whatsappClient.sendText(
             senderPhone,
             'Onboarding ke liye kripya text mein apni dukaan ka naam likhein.',
@@ -1594,10 +1869,11 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
           await markMessageStatus(msg.id, 'done');
           return;
         }
+
         const onboardResult = await onboardingService.handleOnboardingMessage({
           phone_e164: senderPhone,
-          kind: extracted.kind === 'text' ? 'text' : 'button',
-          value: extracted.value,
+          kind: onboardingKind,
+          value: onboardingValue,
         });
         await sendOnboardingReply(senderPhone, onboardResult.reply);
         await markMessageStatus(msg.id, 'done', {
@@ -1918,39 +2194,16 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
           return;
         }
 
-        const namesRes = await pool.query<{ name: string }>(
-          `SELECT name
-           FROM public.customers
-           WHERE business_id = $1
-             AND archived_at IS NULL
-           ORDER BY name ASC
-           LIMIT 200`,
-          [activeBusiness.business_id],
+        const customerNames = await fetchCandidateCustomerNames(activeBusiness.business_id);
+        const quota = await consumeAiQuotaIfEnabled(
+          activeBusiness.business_id,
+          senderPhone,
+          msg.id,
         );
-        const customerNames = namesRes.rows.map((r) => r.name);
-
-        let aiSoftWarning: string | null = null;
-        if (subscriptionService) {
-          const aiQuota = await subscriptionService.consumeQuota(
-            activeBusiness.business_id,
-            'ai_requests',
-          );
-          if (aiQuota.blocked100) {
-            await whatsappClient.sendText(
-              senderPhone,
-              WHATSAPP_MESSAGES.usageBlocked100('ai_requests', aiQuota.limit),
-            );
-            await markMessageStatus(msg.id, 'done', { businessId: resolvedBusinessId });
-            return;
-          }
-          if (aiQuota.warning80Triggered) {
-            aiSoftWarning = WHATSAPP_MESSAGES.usageSoftWarning80(
-              'ai_requests',
-              aiQuota.current,
-              aiQuota.limit,
-            );
-          }
+        if (quota.blocked) {
+          return;
         }
+        const aiSoftWarning = quota.softWarning;
 
         let photoResult;
         try {
@@ -1986,179 +2239,15 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
           return;
         }
 
-        const candidateEntries = photoResult.entries.slice(0, 10);
-        const resolvedEntries: Array<{
-          transaction_type: 'CREDIT' | 'PAYMENT' | 'SALE';
-          customer_id: string | null;
-          customer_name: string | null;
-          create_customer: boolean;
-          amount: string;
-          description: string | null;
-          idempotency_key: string;
-        }> = [];
-        const newCustomerNames = new Set<string>();
-
-        for (let idx = 0; idx < candidateEntries.length; idx += 1) {
-          const item = candidateEntries[idx]!;
-          const checkedAmount = validateBackendAmount(item.amount);
-          if (!checkedAmount) {
-            continue;
-          }
-
-          const rawName = item.customer_name?.trim() ?? null;
-          if (item.transaction_type !== 'SALE' && !rawName) {
-            continue;
-          }
-
-          if (item.transaction_type === 'SALE' && !rawName) {
-            resolvedEntries.push({
-              transaction_type: 'SALE',
-              customer_id: null,
-              customer_name: null,
-              create_customer: false,
-              amount: checkedAmount.formatted,
-              description: item.description?.trim() ?? null,
-              idempotency_key: `wa:${msg.id}:photo:${idx}`,
-            });
-            continue;
-          }
-
-          const matches = await customerService.search(activeBusiness.business_id, {
-            q: rawName!,
-          });
-          if (matches.length > 1) {
-            if (candidateEntries.length === 1) {
-              if (subscriptionService) {
-                const decision = await subscriptionService.checkEntitlement(
-                  activeBusiness.business_id,
-                  { kind: 'write' },
-                );
-                if (!decision.allowed) {
-                  await whatsappClient.sendText(
-                    senderPhone,
-                    WHATSAPP_MESSAGES.subscriptionExpiredWriteBlocked(activeBusiness.business_name),
-                  );
-                  await markMessageStatus(msg.id, 'done', { businessId: resolvedBusinessId });
-                  return;
-                }
-              }
-              const candidates = matches.slice(0, 10).map((m) => ({ id: m.id, name: m.name }));
-              const actionTypeForList: 'CREDIT' | 'PAYMENT' =
-                item.transaction_type === 'PAYMENT' ? 'PAYMENT' : 'CREDIT';
-              await upsertConversationState(
-                senderPhone,
-                activeBusiness.business_id,
-                {
-                  kind: 'select_customer',
-                  next_kind: 'tx',
-                  transaction_type: actionTypeForList,
-                  business_id: activeBusiness.business_id,
-                  amount: checkedAmount.formatted,
-                  description: item.description?.trim() ?? null,
-                  idempotency_key: `wa:${msg.id}:photo:0`,
-                  candidates,
-                },
-                new Date(now.getTime() + PENDING_ACTION_TTL_MS),
-              );
-              await whatsappClient.sendList(senderPhone, {
-                body: WHATSAPP_MESSAGES.selectCustomerForAction({
-                  actionLabel: `${formatInrAmount(checkedAmount.formatted)} ${actionTypeForList === 'CREDIT' ? 'udhaar' : 'jama'}`,
-                  query: rawName!,
-                }),
-                buttonText: 'Customer Chunein',
-                sectionTitle: 'Matching Customers',
-                rows: candidates.map((c) => ({ id: `cust:${c.id}`, title: c.name })),
-              });
-              await markMessageStatus(msg.id, 'done', { businessId: resolvedBusinessId });
-              return;
-            }
-
-            await whatsappClient.sendText(
-              senderPhone,
-              `"${rawName}" naam ke ${matches.length} customers hain (${matches.map((m) => m.name).join(', ')}). Kripya poora naam likh kar dubara photo bhejein.`,
-            );
-            await markMessageStatus(msg.id, 'done', { businessId: resolvedBusinessId });
-            return;
-          }
-
-          if (matches.length === 1 && matches[0]) {
-            resolvedEntries.push({
-              transaction_type: item.transaction_type,
-              customer_id: matches[0].id,
-              customer_name: matches[0].name,
-              create_customer: false,
-              amount: checkedAmount.formatted,
-              description: item.description?.trim() ?? null,
-              idempotency_key: `wa:${msg.id}:photo:${idx}`,
-            });
-          } else {
-            const normKey = rawName!.toLowerCase();
-            const isNew = !newCustomerNames.has(normKey);
-            newCustomerNames.add(normKey);
-            resolvedEntries.push({
-              transaction_type: item.transaction_type,
-              customer_id: null,
-              customer_name: rawName!,
-              create_customer: isNew,
-              amount: checkedAmount.formatted,
-              description: item.description?.trim() ?? null,
-              idempotency_key: `wa:${msg.id}:photo:${idx}`,
-            });
-          }
-        }
-
-        if (resolvedEntries.length === 0) {
-          await whatsappClient.sendText(
-            senderPhone,
-            photoResult.clarification_question ?? WHATSAPP_MESSAGES.photoUnreadable(),
-          );
-          await markMessageStatus(msg.id, 'done', { businessId: resolvedBusinessId });
-          return;
-        }
-
-        if (subscriptionService) {
-          const decision = await subscriptionService.checkEntitlement(activeBusiness.business_id, {
-            kind: resolvedEntries.some((e) => e.create_customer) ? 'create_customer' : 'write',
-          });
-          if (!decision.allowed) {
-            const blockMsg =
-              decision.reason === 'CUSTOMER_LIMIT_REACHED'
-                ? WHATSAPP_MESSAGES.customerLimitReached(decision.subscription.limits.customers)
-                : WHATSAPP_MESSAGES.subscriptionExpiredWriteBlocked(activeBusiness.business_name);
-            await whatsappClient.sendText(senderPhone, blockMsg);
-            await markMessageStatus(msg.id, 'done', { businessId: resolvedBusinessId });
-            return;
-          }
-        }
-
-        await upsertConversationState(
+        await resolveAndPromptMultiKhataEntries({
           senderPhone,
-          activeBusiness.business_id,
-          {
-            kind: 'confirm_photo_entries',
-            business_id: activeBusiness.business_id,
-            entries: resolvedEntries,
-          },
-          new Date(now.getTime() + PENDING_ACTION_TTL_MS),
-        );
-
-        await whatsappClient.sendButtons(
-          senderPhone,
-          WHATSAPP_MESSAGES.confirmPhotoEntries({
-            businessName: activeBusiness.business_name,
-            items: resolvedEntries.map((entry) => ({
-              customerName: entry.customer_name,
-              createCustomer: entry.create_customer,
-              actionType: entry.transaction_type,
-              amount: entry.amount,
-              description: entry.description,
-            })),
-          }),
-          [
-            { id: 'confirm_yes', title: 'Haan' },
-            { id: 'confirm_no', title: 'Nahi' },
-          ],
-        );
+          messageId: msg.id,
+          activeBusiness,
+          source: 'photo',
+          entries: photoResult.entries,
+          fallbackText: photoResult.clarification_question ?? WHATSAPP_MESSAGES.photoUnreadable(),
+          now,
+        });
 
         if (waSoftWarning) await whatsappClient.sendText(senderPhone, waSoftWarning);
         if (aiSoftWarning) await whatsappClient.sendText(senderPhone, aiSoftWarning);
@@ -2236,40 +2325,14 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
       }
 
       // 4. Fetch ONLY candidate customer names for this business (no IDs, no balances, no other tenants)
-      const namesRes = await pool.query<{ name: string }>(
-        `SELECT name
-         FROM public.customers
-         WHERE business_id = $1
-           AND archived_at IS NULL
-         ORDER BY name ASC
-         LIMIT 200`,
-        [activeBusiness.business_id],
-      );
-      const customerNames = namesRes.rows.map((r) => r.name);
+      const customerNames = await fetchCandidateCustomerNames(activeBusiness.business_id);
 
       // 5. Extract intent via AIProvider (with business_id bound only for backend ai_processing_logs)
-      let aiSoftWarning: string | null = null;
-      if (subscriptionService) {
-        const aiQuota = await subscriptionService.consumeQuota(
-          activeBusiness.business_id,
-          'ai_requests',
-        );
-        if (aiQuota.blocked100) {
-          await whatsappClient.sendText(
-            senderPhone,
-            WHATSAPP_MESSAGES.usageBlocked100('ai_requests', aiQuota.limit),
-          );
-          await markMessageStatus(msg.id, 'done', { businessId: resolvedBusinessId });
-          return;
-        }
-        if (aiQuota.warning80Triggered) {
-          aiSoftWarning = WHATSAPP_MESSAGES.usageSoftWarning80(
-            'ai_requests',
-            aiQuota.current,
-            aiQuota.limit,
-          );
-        }
+      const quota = await consumeAiQuotaIfEnabled(activeBusiness.business_id, senderPhone, msg.id);
+      if (quota.blocked) {
+        return;
       }
+      const aiSoftWarning = quota.softWarning;
 
       let intentResult: IntentResult;
       try {
