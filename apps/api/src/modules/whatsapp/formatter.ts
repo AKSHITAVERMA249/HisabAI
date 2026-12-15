@@ -1,5 +1,6 @@
 import {
   parseDecimalToPaise,
+  type BusinessSalesAnalysisResponse,
   type CustomerWithBalance,
   type DailySummary,
   type DairyDailySummary,
@@ -41,6 +42,7 @@ export const WHATSAPP_MESSAGES = {
         '- "Ramesh ka balance kitna hai" — baaki dekhein',
         '- "Ramesh ka khata dikhao" — statement dekhein',
         '- "aaj ka hisab" — aaj ki report dekhein',
+        '- "sales analysis" ya "kaunsa product zyada bika" — AI report paayein',
         '- "dashboard dikhao" ya "magic link do" — web dashboard login link paayein',
         '- Khata register/parchi ki photo bhejein — entries scan karein',
       ].join('\n') + switchHint
@@ -427,5 +429,50 @@ export const WHATSAPP_MESSAGES = {
       return `${idx + 1}. ${target}: ${formatInrAmount(item.amount)} ${labelMap[item.actionType]}${bal}`;
     });
     return [`Done! Photo se ${items.length} entries save ho gayi:`, ...lines].join('\n');
+  },
+
+  salesAnalysisReport(businessName: string, analysis: BusinessSalesAnalysisResponse): string {
+    const { metrics, insights } = analysis;
+    const periodLabel =
+      metrics.period === '7d' ? '7 din' : metrics.period === '30d' ? '30 din' : '90 din';
+    const growthNote =
+      metrics.volume_change_percent !== null
+        ? ` (${metrics.volume_change_percent >= 0 ? '+' : ''}${metrics.volume_change_percent}% vs pichla period)`
+        : '';
+
+    const parts: string[] = [
+      `*${businessName}* — AI Sales & Khata Analysis (${periodLabel})`,
+      `Cash Bikri: ${formatInrAmount(metrics.total_sales)} | Udhaar: ${formatInrAmount(metrics.credit_added)}`,
+      `Kul Volume: ${formatInrAmount(metrics.gross_business_volume)}${growthNote}`,
+      `Vasooli: ${formatInrAmount(metrics.payments_collected)} | Kul Baaki: ${formatInrAmount(metrics.total_outstanding)}`,
+    ];
+
+    if (metrics.busiest_day_label && metrics.busiest_day_volume) {
+      parts.push(
+        `Sabse Busy Din: ${metrics.busiest_day_label} (${formatInrAmount(metrics.busiest_day_volume)})`,
+      );
+    }
+
+    parts.push('', `*Summary:* ${insights.summary_headline}`);
+
+    if (insights.top_products.length > 0) {
+      parts.push('', '*High-Demand Products:*');
+      for (const prod of insights.top_products.slice(0, 5)) {
+        parts.push(
+          `- ${prod.product_name} [${prod.demand_level.toUpperCase()}, ${prod.mention_count}x]: ${prod.approx_sales_note}`,
+        );
+      }
+    }
+
+    parts.push('', '*Sales Badhane ke Tips:*');
+    for (const tip of insights.sales_improvement_tips.slice(0, 4)) {
+      parts.push(`• ${tip}`);
+    }
+
+    if (insights.data_quality_note) {
+      parts.push('', `_${insights.data_quality_note}_`);
+    }
+
+    return parts.join('\n');
   },
 } as const;

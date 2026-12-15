@@ -1,6 +1,8 @@
 import type {
+  AnalysisPeriod,
   BusinessMembersResponse,
   BusinessRole,
+  BusinessSalesAnalysisResponse,
   CreateCustomerBody,
   CreateFatSnfRateBody,
   CreateMilkRateBody,
@@ -348,6 +350,18 @@ export const apiClient = {
     return apiRequest<OutstandingReport>('/api/reports/outstanding', {
       token,
       businessId,
+    });
+  },
+
+  getAiSalesAnalysis(
+    token: string,
+    businessId: string,
+    period: AnalysisPeriod = '7d',
+  ): Promise<BusinessSalesAnalysisResponse> {
+    return apiRequest<BusinessSalesAnalysisResponse>('/api/reports/ai-analysis', {
+      token,
+      businessId,
+      params: { period },
     });
   },
 

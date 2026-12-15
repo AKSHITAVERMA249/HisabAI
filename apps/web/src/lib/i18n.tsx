@@ -141,6 +141,16 @@ export interface Messages {
     monthlyTab: string;
     outstandingTab: string;
     statementTab: string;
+    aiTab: string;
+    aiPeriodLabel: string;
+    aiLast7d: string;
+    aiLast30d: string;
+    aiLast90d: string;
+    aiAnalyzeBtn: string;
+    aiTopProducts: string;
+    aiTipsTitle: string;
+    aiNoProducts: string;
+    aiBusiestDay: string;
     selectDate: string;
     selectMonth: string;
     selectCustomer: string;
@@ -310,6 +320,17 @@ const HINGLISH_MESSAGES: Messages = {
     monthlyTab: 'Mahina (Monthly)',
     outstandingTab: 'Baaki List',
     statementTab: 'Grahak Statement',
+    aiTab: 'AI Analysis',
+    aiPeriodLabel: 'Samay Chunein',
+    aiLast7d: 'Pichhle 7 Din',
+    aiLast30d: 'Pichhle 30 Din',
+    aiLast90d: 'Pichhle 90 Din',
+    aiAnalyzeBtn: 'Analyze Karein',
+    aiTopProducts: 'High-Demand Products',
+    aiTipsTitle: 'Sales Badhane ke Tips',
+    aiNoProducts:
+      'Entries mein item ka naam likhein (jaise "Chini 2kg") taaki product demand dikh sake.',
+    aiBusiestDay: 'Sabse Busy Din',
     selectDate: 'Tarikh Chunein',
     selectMonth: 'Mahina Chunein',
     selectCustomer: 'Grahak Chunein',
@@ -478,6 +499,16 @@ const ENGLISH_MESSAGES: Messages = {
     monthlyTab: 'Monthly',
     outstandingTab: 'Outstanding',
     statementTab: 'Customer Statement',
+    aiTab: 'AI Analysis',
+    aiPeriodLabel: 'Analysis Window',
+    aiLast7d: 'Last 7 Days',
+    aiLast30d: 'Last 30 Days',
+    aiLast90d: 'Last 90 Days',
+    aiAnalyzeBtn: 'Refresh Analysis',
+    aiTopProducts: 'High-Demand Products',
+    aiTipsTitle: 'Tips to Improve Sales',
+    aiNoProducts: 'Add item names in transaction notes (e.g. "Sugar 2kg") to track product demand.',
+    aiBusiestDay: 'Busiest Day',
     selectDate: 'Select Date',
     selectMonth: 'Select Month',
     selectCustomer: 'Select Customer',

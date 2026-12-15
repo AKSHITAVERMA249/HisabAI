@@ -1,8 +1,10 @@
 import {
   IntentResultSchema,
   PhotoKhataResultSchema,
+  SalesAnalysisAIResultSchema,
   type IntentResult,
   type PhotoKhataResult,
+  type SalesAnalysisAIResult,
 } from '@hisabai/shared';
 import type { ApiEnv } from '../../config/env.js';
 import type { Logger } from '../../lib/logger.js';
@@ -15,10 +17,12 @@ import {
   IMAGE_EXTRACT_SYSTEM_PROMPT_V1,
   INTENT_PROMPT_VERSION,
   INTENT_SYSTEM_PROMPT_V1,
+  SALES_ANALYSIS_SYSTEM_PROMPT_V1,
   TRANSCRIBE_SYSTEM_PROMPT_V1,
 } from './prompts/intent-v1.js';
 import type {
   AIProvider,
+  AnalyzeBusinessSalesInput,
   ExtractFromImageInput,
   ExtractIntentContext,
   ExtractIntentInput,
@@ -65,6 +69,7 @@ const GEMINI_INTENT_RESPONSE_SCHEMA = {
         'add_milk_record',
         'get_milk_summary',
         'open_dashboard',
+        'get_sales_insights',
         'unknown',
       ],
     },
@@ -102,6 +107,8 @@ const GEMINI_INTENT_RESPONSE_SCHEMA = {
     date: { type: 'STRING', nullable: true },
     date_from: { type: 'STRING', nullable: true },
     date_to: { type: 'STRING', nullable: true },
+    period: { type: 'STRING', enum: ['7d', '30d', '90d'], nullable: true },
+    focus: { type: 'STRING', enum: ['overall', 'products', 'growth'], nullable: true },
     confidence: { type: 'NUMBER' },
     requires_confirmation: { type: 'BOOLEAN', nullable: true },
     missing_fields: {
@@ -134,6 +141,40 @@ const GEMINI_IMAGE_RESPONSE_SCHEMA = {
     clarification_question: { type: 'STRING', nullable: true },
   },
   required: ['entries', 'confidence'],
+};
+
+const GEMINI_SALES_ANALYSIS_RESPONSE_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    summary_headline: { type: 'STRING' },
+    top_products: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          product_name: { type: 'STRING' },
+          mention_count: { type: 'INTEGER' },
+          demand_level: { type: 'STRING', enum: ['high', 'medium', 'emerging'] },
+          approx_sales_note: { type: 'STRING' },
+        },
+        required: ['product_name', 'mention_count', 'demand_level', 'approx_sales_note'],
+      },
+    },
+    demand_trend_note: { type: 'STRING' },
+    sales_improvement_tips: {
+      type: 'ARRAY',
+      items: { type: 'STRING' },
+    },
+    khata_health_note: { type: 'STRING' },
+    data_quality_note: { type: 'STRING', nullable: true },
+  },
+  required: [
+    'summary_headline',
+    'top_products',
+    'demand_trend_note',
+    'sales_improvement_tips',
+    'khata_health_note',
+  ],
 };
 
 function stripNullOptionalFields(raw: unknown): unknown {
@@ -516,6 +557,98 @@ export function createGeminiProvider(deps: GeminiProviderDeps): AIProvider {
       } catch (err) {
         await logCall({
           intent: 'photo_extract',
+          inputTokens: hasTokenData ? totalInputTokens : null,
+          outputTokens: hasTokenData ? totalOutputTokens : null,
+          status: 'error',
+          latencyMs: performance.now() - startedAt,
+        });
+        throw err;
+      }
+    },
+
+    async analyzeBusinessSales(input: AnalyzeBusinessSalesInput): Promise<SalesAnalysisAIResult> {
+      const startedAt = performance.now();
+      let totalInputTokens = 0;
+      let totalOutputTokens = 0;
+      let hasTokenData = false;
+
+      const buildBody = (retryHint?: string) => ({
+        systemInstruction: {
+          parts: [{ text: SALES_ANALYSIS_SYSTEM_PROMPT_V1 }],
+        },
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: JSON.stringify({
+                  business_type: input.businessType,
+                  period: input.period,
+                  metrics: input.metrics,
+                  anonymized_items: input.anonymizedItems,
+                  ...(retryHint ? { validation_retry_note: retryHint } : {}),
+                }),
+              },
+            ],
+          },
+        ],
+        generationConfig: {
+          temperature: 0.2,
+          responseMimeType: 'application/json',
+          responseSchema: GEMINI_SALES_ANALYSIS_RESPONSE_SCHEMA,
+        },
+      });
+
+      try {
+        const first = await callGemini(buildBody());
+        if (first.inputTokens !== null) {
+          totalInputTokens += first.inputTokens;
+          hasTokenData = true;
+        }
+        if (first.outputTokens !== null) {
+          totalOutputTokens += first.outputTokens;
+          hasTokenData = true;
+        }
+
+        try {
+          const validated = SalesAnalysisAIResultSchema.parse(JSON.parse(first.text));
+          await logCall({
+            intent: 'sales_analysis',
+            inputTokens: hasTokenData ? totalInputTokens : null,
+            outputTokens: hasTokenData ? totalOutputTokens : null,
+            status: 'success',
+            latencyMs: performance.now() - startedAt,
+          });
+          return validated;
+        } catch (firstErr) {
+          logger?.warn({ err: firstErr }, 'Gemini sales analysis failed validation; retrying once');
+          const retry = await callGemini(
+            buildBody(
+              'Previous JSON output failed schema validation. Return strict valid JSON only.',
+            ),
+          );
+          if (retry.inputTokens !== null) {
+            totalInputTokens += retry.inputTokens;
+            hasTokenData = true;
+          }
+          if (retry.outputTokens !== null) {
+            totalOutputTokens += retry.outputTokens;
+            hasTokenData = true;
+          }
+
+          const retryValidated = SalesAnalysisAIResultSchema.parse(JSON.parse(retry.text));
+          await logCall({
+            intent: 'sales_analysis',
+            inputTokens: hasTokenData ? totalInputTokens : null,
+            outputTokens: hasTokenData ? totalOutputTokens : null,
+            status: 'retry_success',
+            latencyMs: performance.now() - startedAt,
+          });
+          return retryValidated;
+        }
+      } catch (err) {
+        await logCall({
+          intent: 'sales_analysis',
           inputTokens: hasTokenData ? totalInputTokens : null,
           outputTokens: hasTokenData ? totalOutputTokens : null,
           status: 'error',

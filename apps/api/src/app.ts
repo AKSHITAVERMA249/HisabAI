@@ -32,6 +32,7 @@ import type { AIProvider } from './modules/ai/types.js';
 import { createStubBillingProvider } from './modules/billing/stubBillingProvider.js';
 import type { BillingProvider } from './modules/billing/types.js';
 import { createDairyService } from './modules/dairy/dairyService.js';
+import { createSalesAnalysisService } from './modules/insights/salesAnalysisService.js';
 import { createCustomerService } from './modules/khata/customerService.js';
 import { createLedgerService } from './modules/khata/ledgerService.js';
 import { createOnboardingService } from './modules/onboarding/service.js';
@@ -212,6 +213,12 @@ export function createApp(deps: CreateAppDeps): Express {
     });
     const aiLogService = createAILogService(deps.pool, logger);
     const aiProvider = deps.aiProvider ?? createGeminiProvider({ env, aiLogService, logger });
+    const salesAnalysisService = createSalesAnalysisService({
+      pool: deps.pool,
+      aiProvider,
+      logger,
+      now: deps.now,
+    });
     const mediaClient = deps.mediaClient ?? createWhatsAppMediaClient({ env });
     const inboundProcessor = createInboundWhatsAppProcessor({
       pool: deps.pool,
@@ -222,6 +229,7 @@ export function createApp(deps: CreateAppDeps): Express {
       reminderService,
       dairyService,
       subscriptionService,
+      salesAnalysisService,
       createMagicLink: magicLinkService.createMagicLink,
       aiProvider,
       mediaClient,
@@ -308,7 +316,12 @@ export function createApp(deps: CreateAppDeps): Express {
       requireAuth,
       resolveBusiness,
       checkReadEntitlement,
-      createReportsRouter({ ledgerService, customerService }),
+      createReportsRouter({
+        ledgerService,
+        customerService,
+        salesAnalysisService,
+        subscriptionService,
+      }),
     );
     app.use(
       '/api/reminders',

@@ -1,13 +1,16 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import {
+  AiSalesAnalysisQuerySchema,
   DailyReportQuerySchema,
   MonthlyReportQuerySchema,
   StatementPdfQuerySchema,
   StatementQuerySchema,
   TrendReportQuerySchema,
 } from '@hisabai/shared';
+import { AppError } from '../middleware/errorHandler.js';
 import { requireRole } from '../middleware/requireRole.js';
+import type { createSalesAnalysisService } from '../modules/insights/salesAnalysisService.js';
 import type { createCustomerService } from '../modules/khata/customerService.js';
 import type { createLedgerService } from '../modules/khata/ledgerService.js';
 import {
@@ -16,6 +19,7 @@ import {
   generateMonthlyReportPdf,
   generateOutstandingReportPdf,
 } from '../modules/khata/reportPdfService.js';
+import type { createSubscriptionService } from '../modules/subscriptions/subscriptionService.js';
 
 const LedgerCustomerParamsSchema = z.object({
   customerId: z.string().uuid('Invalid customerId'),
@@ -24,6 +28,8 @@ const LedgerCustomerParamsSchema = z.object({
 export interface LedgerRouterDeps {
   ledgerService: ReturnType<typeof createLedgerService>;
   customerService?: ReturnType<typeof createCustomerService>;
+  salesAnalysisService?: ReturnType<typeof createSalesAnalysisService>;
+  subscriptionService?: ReturnType<typeof createSubscriptionService>;
 }
 
 export function createLedgerRouter({ ledgerService }: LedgerRouterDeps): Router {
@@ -47,7 +53,12 @@ export function createLedgerRouter({ ledgerService }: LedgerRouterDeps): Router 
   return router;
 }
 
-export function createReportsRouter({ ledgerService, customerService }: LedgerRouterDeps): Router {
+export function createReportsRouter({
+  ledgerService,
+  customerService,
+  salesAnalysisService,
+  subscriptionService,
+}: LedgerRouterDeps): Router {
   const router = Router();
   const memberRoles = requireRole('owner', 'manager', 'staff');
 
@@ -76,6 +87,31 @@ export function createReportsRouter({ ledgerService, customerService }: LedgerRo
     const report = await ledgerService.getOutstandingReport(req.business!.id);
 
     res.status(200).json(report);
+  });
+
+  router.get('/ai-analysis', memberRoles, async (req, res) => {
+    if (!salesAnalysisService) {
+      throw new AppError(503, 'SERVICE_UNAVAILABLE', 'AI sales analysis is not configured');
+    }
+
+    const query = AiSalesAnalysisQuerySchema.parse(req.query);
+    if (subscriptionService) {
+      const quota = await subscriptionService.consumeQuota(req.business!.id, 'ai_requests');
+      if (quota.blocked100) {
+        throw new AppError(
+          429,
+          'RATE_LIMITED',
+          `Monthly AI analysis limit (${quota.limit}) reached for your current plan`,
+        );
+      }
+    }
+
+    const analysis = await salesAnalysisService.analyzeBusinessSales({
+      businessId: req.business!.id,
+      businessType: req.business!.business_type,
+      period: query.period,
+    });
+    res.status(200).json(analysis);
   });
 
   router.get('/statement.pdf', memberRoles, async (req, res) => {

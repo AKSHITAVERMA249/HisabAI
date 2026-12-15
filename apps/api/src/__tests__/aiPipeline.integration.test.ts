@@ -15,6 +15,7 @@ import { createAILogService } from '../modules/ai/aiLogService.js';
 import { createGeminiProvider } from '../modules/ai/geminiProvider.js';
 import type { AIProvider } from '../modules/ai/types.js';
 import { createCustomerService } from '../modules/khata/customerService.js';
+import { createLedgerService } from '../modules/khata/ledgerService.js';
 import { phoneToInternalEmail } from '../modules/onboarding/service.js';
 import type { createInboundWhatsAppProcessor } from '../modules/whatsapp/inboundProcessor.js';
 import type { WhatsAppMediaClient } from '../modules/whatsapp/mediaClient.js';
@@ -746,5 +747,176 @@ describe('SPEC 05 AI intent pipeline, voice notes, prompt-injection & outage int
 
     expect((await customerService.getById(bizId, ramesh.id)).balance).toBe('500.00');
     expect((await customerService.getById(bizId, suresh.id)).balance).toBe('-300.00');
+  });
+
+  it('analyzes live khata + sales on demand via WhatsApp and /api/reports/ai-analysis with zero PII sent to AI', async () => {
+    const { phoneDigits, userId, bizId, ramesh } = await seedMerchantWithCustomers();
+    const ledgerService = createLedgerService({ pool });
+    const ctx = { businessId: bizId, actorId: userId, role: 'owner' as const };
+
+    await ledgerService.recordSale(ctx, {
+      amount: '400.00',
+      description: 'Chini 5kg, Chai Patti',
+      idempotencyKey: `sale-1-${crypto.randomUUID()}`,
+    });
+    await ledgerService.addCredit(ctx, {
+      customerId: ramesh.id,
+      amount: '600.00',
+      description: 'Chini 4kg, Mustard Oil 2L',
+      idempotencyKey: `cred-1-${crypto.randomUUID()}`,
+    });
+    const toReverse = await ledgerService.recordSale(ctx, {
+      amount: '999.00',
+      description: 'Mistake Entry Sugar',
+      idempotencyKey: `sale-rev-${crypto.randomUUID()}`,
+    });
+    await ledgerService.reverse(ctx, {
+      transactionId: toReverse.transaction.id,
+      idempotencyKey: `rev-${crypto.randomUUID()}`,
+      reason: 'Wrong bill',
+    });
+    await ledgerService.recordPayment(ctx, {
+      customerId: ramesh.id,
+      amount: '250.00',
+      description: 'Cash vasooli',
+      idempotencyKey: `pay-1-${crypto.randomUUID()}`,
+    });
+
+    const recorder = createRecorderClient();
+    let processorRef: ReturnType<typeof createInboundWhatsAppProcessor> | undefined;
+    let capturedPromptText = '';
+
+    const aiLogService = createAILogService(pool);
+    const geminiFetch: typeof fetch = async (_url, init) => {
+      const bodyStr = String(init?.body ?? '');
+      if (bodyStr.includes('business insights analyst')) {
+        capturedPromptText = bodyStr;
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        summary_headline: 'Is hafte kul ₹1,000 ka business aur ₹250 vasooli hui.',
+                        top_products: [
+                          {
+                            product_name: 'Chini / Sugar',
+                            mention_count: 2,
+                            demand_level: 'high',
+                            approx_sales_note: '2 bills mein Chini bikri hui',
+                          },
+                        ],
+                        demand_trend_note: 'Chini sabse zyada high demand mein rahi.',
+                        sales_improvement_tips: [
+                          'Chini aur Mustard Oil ka weekend combo offer banayein.',
+                          'Ramesh jaise baaki customers ko reminder bhej kar recovery badhayein.',
+                        ],
+                        khata_health_note: 'Kul ₹350 udhaar baaki hai.',
+                        data_quality_note: null,
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+            usageMetadata: { promptTokenCount: 180, candidatesTokenCount: 95 },
+          }),
+          { status: 200 },
+        );
+      }
+
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      intent: 'get_sales_insights',
+                      period: '7d',
+                      focus: 'overall',
+                      confidence: 0.95,
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+          usageMetadata: { promptTokenCount: 90, candidatesTokenCount: 25 },
+        }),
+        { status: 200 },
+      );
+    };
+
+    const aiProvider = createGeminiProvider({
+      env,
+      aiLogService,
+      fetchImpl: geminiFetch,
+    });
+
+    const app = createApp({
+      env,
+      pool,
+      whatsappClient: recorder.client,
+      aiProvider,
+      verifyAuthToken: async () => ({
+        id: userId,
+        email: phoneToInternalEmail(`+${phoneDigits}`),
+        phone: `+${phoneDigits}`,
+      }),
+      onWebhookProcessorReady: (p) => {
+        processorRef = p;
+      },
+    });
+
+    // 1. Trigger via Dashboard REST API
+    const apiRes = await request(app)
+      .get('/api/reports/ai-analysis?period=7d')
+      .set('Authorization', 'Bearer test-token')
+      .set('X-Business-Id', bizId);
+
+    expect(apiRes.status).toBe(200);
+    expect(apiRes.body.ai_status).toBe('ai');
+    expect(apiRes.body.metrics.total_sales).toBe('400.00');
+    expect(apiRes.body.metrics.credit_added).toBe('600.00');
+    expect(apiRes.body.metrics.gross_business_volume).toBe('1000.00');
+    expect(apiRes.body.metrics.payments_collected).toBe('250.00');
+    expect(apiRes.body.metrics.total_outstanding).toBe('350.00');
+    expect(apiRes.body.insights.top_products[0]?.product_name).toBe('Chini / Sugar');
+
+    // Privacy & reversal exclusion guarantees: zero PII and no reversed item sent to Gemini
+    expect(capturedPromptText).toContain('Chini 5kg, Chai Patti');
+    expect(capturedPromptText).not.toContain('Ramesh');
+    expect(capturedPromptText).not.toContain(ramesh.id);
+    expect(capturedPromptText).not.toContain('Mistake Entry Sugar');
+
+    // 2. Trigger via natural WhatsApp query
+    const waReq = buildSignedWebhookRequest({
+      appSecret: env.WHATSAPP_APP_SECRET,
+      fromDigits: phoneDigits,
+      messageId: `wamid.insights.${crypto.randomUUID()}`,
+      message: {
+        type: 'text',
+        text: { body: 'is hafte ka sales analysis batao kaunsa product zyada bika' },
+      },
+    });
+    await request(app)
+      .post('/api/webhooks/whatsapp')
+      .set('Content-Type', 'application/json')
+      .set('X-Hub-Signature-256', waReq.sig)
+      .send(waReq.rawBody);
+    await processorRef!.waitForIdle();
+
+    const waReply = recorder.sent.at(-1);
+    expect(waReply?.kind).toBe('text');
+    if (waReply?.kind === 'text') {
+      expect(waReply.body).toContain('AI Sales & Khata Analysis');
+      expect(waReply.body).toContain('Chini / Sugar');
+      expect(waReply.body).toContain('₹1,000');
+      expect(waReply.body).toContain('Sales Badhane ke Tips');
+    }
   });
 });

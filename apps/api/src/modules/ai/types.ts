@@ -1,4 +1,11 @@
-import type { IntentResult, PhotoKhataResult } from '@hisabai/shared';
+import type {
+  AnalysisPeriod,
+  BusinessType,
+  IntentResult,
+  PhotoKhataResult,
+  SalesAnalysisAIResult,
+  SalesAnalysisMetrics,
+} from '@hisabai/shared';
 
 export interface ExtractIntentInput {
   message: string;
@@ -24,6 +31,21 @@ export interface ExtractFromImageInput {
   caption?: string;
 }
 
+export interface AnonymizedSaleItem {
+  transaction_type: 'CREDIT' | 'SALE';
+  amount: string;
+  description: string | null;
+  ist_date: string;
+  day_of_week: string;
+}
+
+export interface AnalyzeBusinessSalesInput {
+  businessType: BusinessType;
+  period: AnalysisPeriod;
+  metrics: SalesAnalysisMetrics;
+  anonymizedItems: AnonymizedSaleItem[];
+}
+
 export interface AIProvider {
   extractIntent(input: ExtractIntentInput, context: ExtractIntentContext): Promise<IntentResult>;
   transcribe(audio: TranscribeAudioInput): Promise<string>;
@@ -31,4 +53,5 @@ export interface AIProvider {
     input: ExtractFromImageInput,
     context: ExtractIntentContext,
   ): Promise<PhotoKhataResult>;
+  analyzeBusinessSales?(input: AnalyzeBusinessSalesInput): Promise<SalesAnalysisAIResult>;
 }

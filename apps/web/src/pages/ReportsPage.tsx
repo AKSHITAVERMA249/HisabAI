@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import type {
+  AnalysisPeriod,
+  BusinessSalesAnalysisResponse,
   CustomerWithBalance,
   DailySummary,
   MonthlyReport,
@@ -17,7 +19,7 @@ import {
 } from '../lib/format';
 import { useI18n } from '../lib/i18n';
 
-type ReportTab = 'daily' | 'monthly' | 'outstanding' | 'statement';
+type ReportTab = 'daily' | 'monthly' | 'outstanding' | 'statement' | 'ai';
 
 export function ReportsPage() {
   const { accessToken, activeBusinessId } = useAuth();
@@ -35,6 +37,8 @@ export function ReportsPage() {
   const [monthlyReport, setMonthlyReport] = useState<MonthlyReport | null>(null);
   const [outstandingReport, setOutstandingReport] = useState<OutstandingReport | null>(null);
   const [statement, setStatement] = useState<CustomerLedgerStatementResponse | null>(null);
+  const [aiPeriod, setAiPeriod] = useState<AnalysisPeriod>('7d');
+  const [aiAnalysis, setAiAnalysis] = useState<BusinessSalesAnalysisResponse | null>(null);
 
   const [loading, setLoading] = useState(true);
   const [downloadingPdf, setDownloadingPdf] = useState(false);
@@ -81,13 +85,26 @@ export function ReportsPage() {
           { from: stmtFrom || undefined, to: stmtTo || undefined },
         );
         setStatement(res);
+      } else if (tab === 'ai') {
+        const res = await apiClient.getAiSalesAnalysis(accessToken, activeBusinessId, aiPeriod);
+        setAiAnalysis(res);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load report');
     } finally {
       setLoading(false);
     }
-  }, [accessToken, activeBusinessId, tab, date, month, selectedCustomerId, stmtFrom, stmtTo]);
+  }, [
+    accessToken,
+    activeBusinessId,
+    tab,
+    date,
+    month,
+    selectedCustomerId,
+    stmtFrom,
+    stmtTo,
+    aiPeriod,
+  ]);
 
   useEffect(() => {
     void loadActiveTab();
@@ -139,20 +156,23 @@ export function ReportsPage() {
     { id: 'monthly', label: t.reports.monthlyTab },
     { id: 'outstanding', label: t.reports.outstandingTab },
     { id: 'statement', label: t.reports.statementTab },
+    { id: 'ai', label: t.reports.aiTab },
   ];
 
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-xl font-bold text-slate-900 sm:text-2xl">{t.reports.title}</h1>
-        <button
-          type="button"
-          disabled={downloadingPdf || (tab === 'statement' && !selectedCustomerId)}
-          onClick={() => void handleExportPdf()}
-          className="cursor-pointer rounded-lg bg-emerald-700 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50 sm:text-sm"
-        >
-          {downloadingPdf ? t.common.downloadingPdf : t.common.downloadPdf}
-        </button>
+        {tab !== 'ai' && (
+          <button
+            type="button"
+            disabled={downloadingPdf || (tab === 'statement' && !selectedCustomerId)}
+            onClick={() => void handleExportPdf()}
+            className="cursor-pointer rounded-lg bg-emerald-700 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50 sm:text-sm"
+          >
+            {downloadingPdf ? t.common.downloadingPdf : t.common.downloadPdf}
+          </button>
+        )}
       </div>
 
       <div className="flex flex-wrap gap-2 rounded-xl border border-slate-200 bg-white p-2 shadow-xs">
@@ -465,6 +485,127 @@ export function ReportsPage() {
                   ))}
                 </ul>
               )}
+            </div>
+          ) : null}
+        </div>
+      )}
+
+      {tab === 'ai' && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-end justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4">
+            <div>
+              <label htmlFor="ai-period" className="block text-xs font-medium text-slate-600">
+                {t.reports.aiPeriodLabel}
+              </label>
+              <select
+                id="ai-period"
+                value={aiPeriod}
+                onChange={(e) => setAiPeriod(e.target.value as AnalysisPeriod)}
+                className="mt-1 rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900"
+              >
+                <option value="7d">{t.reports.aiLast7d}</option>
+                <option value="30d">{t.reports.aiLast30d}</option>
+                <option value="90d">{t.reports.aiLast90d}</option>
+              </select>
+            </div>
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => void loadActiveTab()}
+              className="cursor-pointer rounded-lg bg-emerald-700 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50 sm:text-sm"
+            >
+              {t.reports.aiAnalyzeBtn}
+            </button>
+          </div>
+
+          {loading ? (
+            <CardSkeleton count={4} />
+          ) : aiAnalysis ? (
+            <div className="space-y-4">
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4">
+                <p className="text-sm font-semibold text-emerald-950">
+                  {aiAnalysis.insights.summary_headline}
+                </p>
+                <p className="mt-1 text-xs text-emerald-800">
+                  {aiAnalysis.metrics.period_start} → {aiAnalysis.metrics.period_end} (IST) •{' '}
+                  {aiAnalysis.insights.demand_trend_note}
+                </p>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+                <div className="rounded-xl border border-slate-200 bg-white p-4">
+                  <p className="text-xs text-slate-600">{t.dashboard.todaySales}</p>
+                  <p className="mt-1 text-lg font-bold text-emerald-800">
+                    {formatInr(aiAnalysis.metrics.total_sales)}
+                  </p>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-white p-4">
+                  <p className="text-xs text-slate-600">{t.dashboard.todayCredit}</p>
+                  <p className="mt-1 text-lg font-bold text-amber-800">
+                    {formatInr(aiAnalysis.metrics.credit_added)}
+                  </p>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-white p-4">
+                  <p className="text-xs text-slate-600">{t.dashboard.todayCollections}</p>
+                  <p className="mt-1 text-lg font-bold text-sky-800">
+                    {formatInr(aiAnalysis.metrics.payments_collected)}
+                  </p>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-white p-4">
+                  <p className="text-xs text-slate-600">{t.dashboard.totalOutstanding}</p>
+                  <p className="mt-1 text-lg font-bold text-slate-900">
+                    {formatInr(aiAnalysis.metrics.total_outstanding)}
+                  </p>
+                </div>
+                <div className="col-span-2 rounded-xl border border-slate-200 bg-white p-4 lg:col-span-1">
+                  <p className="text-xs text-slate-600">{t.reports.aiBusiestDay}</p>
+                  <p className="mt-1 text-sm font-bold text-slate-900">
+                    {aiAnalysis.metrics.busiest_day_label ?? '—'}
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid gap-4 lg:grid-cols-2">
+                <div className="rounded-xl border border-slate-200 bg-white p-4">
+                  <h2 className="text-sm font-bold text-slate-900">{t.reports.aiTopProducts}</h2>
+                  {aiAnalysis.insights.top_products.length === 0 ? (
+                    <p className="mt-2 text-sm text-slate-600">
+                      {aiAnalysis.insights.data_quality_note ?? t.reports.aiNoProducts}
+                    </p>
+                  ) : (
+                    <ul className="mt-3 space-y-2.5">
+                      {aiAnalysis.insights.top_products.map((prod) => (
+                        <li
+                          key={prod.product_name}
+                          className="flex items-start justify-between gap-2 rounded-lg border border-slate-100 bg-slate-50 p-2.5"
+                        >
+                          <div>
+                            <p className="text-sm font-semibold text-slate-900">
+                              {prod.product_name}
+                            </p>
+                            <p className="text-xs text-slate-600">{prod.approx_sales_note}</p>
+                          </div>
+                          <span className="shrink-0 rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-semibold text-emerald-800 uppercase">
+                            {prod.demand_level} • {prod.mention_count}x
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+
+                <div className="rounded-xl border border-slate-200 bg-white p-4">
+                  <h2 className="text-sm font-bold text-slate-900">{t.reports.aiTipsTitle}</h2>
+                  <ul className="mt-3 list-disc space-y-2 pl-5 text-sm text-slate-800">
+                    {aiAnalysis.insights.sales_improvement_tips.map((tip, idx) => (
+                      <li key={idx}>{tip}</li>
+                    ))}
+                  </ul>
+                  <p className="mt-4 rounded-lg bg-amber-50 p-2.5 text-xs text-amber-900">
+                    {aiAnalysis.insights.khata_health_note}
+                  </p>
+                </div>
+              </div>
             </div>
           ) : null}
         </div>

@@ -176,4 +176,79 @@ describe('DashboardPage & Auth Routing', () => {
     await user.selectOptions(switcher, BIZ_2_ID);
     expect(switchBusiness).toHaveBeenCalledWith(BIZ_2_ID);
   });
+
+  it('renders on-demand AI Analysis tab on /reports with high-demand products and tips', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(apiClient, 'getCustomers').mockResolvedValue({
+      customers: [],
+      total: 0,
+      limit: 100,
+      offset: 0,
+    });
+    vi.spyOn(apiClient, 'getDailyReport').mockResolvedValue({
+      date: '2026-12-15',
+      timezone: 'Asia/Kolkata',
+      total_sales: '500.00',
+      credit_added: '200.00',
+      payments_collected: '100.00',
+      total_outstanding: '800.00',
+      transaction_count: 2,
+    });
+    vi.spyOn(apiClient, 'getAiSalesAnalysis').mockResolvedValue({
+      business_id: BIZ_1_ID,
+      business_type: 'shopkeeper',
+      ai_status: 'ai',
+      metrics: {
+        period: '7d',
+        period_start: '2026-12-09',
+        period_end: '2026-12-15',
+        timezone: 'Asia/Kolkata',
+        total_sales: '1800.00',
+        credit_added: '900.00',
+        payments_collected: '700.00',
+        gross_business_volume: '2700.00',
+        total_outstanding: '1500.00',
+        overdue_customer_count: 3,
+        transaction_count: 8,
+        described_transaction_count: 6,
+        previous_period_volume: '2000.00',
+        volume_change_percent: 35,
+        busiest_day_label: 'Sunday (2026-12-13)',
+        busiest_day_volume: '950.00',
+      },
+      insights: {
+        summary_headline: 'Is hafte bikri 35% badhi aur Chini sabse zyada biki.',
+        top_products: [
+          {
+            product_name: 'Chini / Sugar',
+            mention_count: 4,
+            demand_level: 'high',
+            approx_sales_note: '4 bills mein frequent demand',
+          },
+        ],
+        demand_trend_note: 'Sunday ko peak demand dekhi gayi.',
+        sales_improvement_tips: ['Chini aur Chai Patti ka combo pack banayein.'],
+        khata_health_note: '3 customers par ₹1,500 baaki hai.',
+        data_quality_note: null,
+      },
+    });
+
+    render(
+      <I18nProvider initialLang="hinglish">
+        <AuthContext.Provider value={createAuthenticatedAuth()}>
+          <MemoryRouter initialEntries={['/reports']}>
+            <AppRoutes />
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </I18nProvider>,
+    );
+
+    await user.click(await screen.findByRole('button', { name: 'AI Analysis' }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Chini \/ Sugar/i)).toBeInTheDocument();
+    });
+    expect(screen.getByText(/Chini aur Chai Patti ka combo pack banayein/i)).toBeInTheDocument();
+    expect(screen.getByText(/Sunday \(2026-12-13\)/i)).toBeInTheDocument();
+  });
 });

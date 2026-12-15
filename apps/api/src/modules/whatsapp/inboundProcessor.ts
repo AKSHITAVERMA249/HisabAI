@@ -20,6 +20,7 @@ import { runWithAIBusinessContext } from '../ai/aiLogService.js';
 import { normalizeDevanagariDigits } from '../ai/hindiNumbers.js';
 import type { AIProvider } from '../ai/types.js';
 import type { createDairyService } from '../dairy/dairyService.js';
+import type { createSalesAnalysisService } from '../insights/salesAnalysisService.js';
 import type { createCustomerService } from '../khata/customerService.js';
 import type { createLedgerService } from '../khata/ledgerService.js';
 import { getIstDateString } from '../khata/normalize.js';
@@ -171,6 +172,7 @@ export interface InboundProcessorDeps {
   reminderService?: ReturnType<typeof createReminderService>;
   dairyService?: ReturnType<typeof createDairyService>;
   subscriptionService?: ReturnType<typeof createSubscriptionService>;
+  salesAnalysisService?: ReturnType<typeof createSalesAnalysisService>;
   createMagicLink?: (userId: string) => Promise<{ url: string; expiresAt: Date }>;
   aiProvider: AIProvider;
   mediaClient?: WhatsAppMediaClient;
@@ -333,7 +335,8 @@ function isReadIntentName(intent: IntentResult['intent']): boolean {
     intent === 'get_history' ||
     intent === 'get_daily_summary' ||
     intent === 'get_milk_summary' ||
-    intent === 'open_dashboard'
+    intent === 'open_dashboard' ||
+    intent === 'get_sales_insights'
   );
 }
 
@@ -347,6 +350,7 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
     reminderService,
     dairyService,
     subscriptionService,
+    salesAnalysisService,
     createMagicLink,
     aiProvider,
     mediaClient,
@@ -1133,6 +1137,29 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
         await whatsappClient.sendText(
           senderPhone,
           WHATSAPP_MESSAGES.dailySummary(activeBusiness.business_name, summary),
+        );
+        return;
+      }
+
+      case 'get_sales_insights': {
+        if (!salesAnalysisService) {
+          await whatsappClient.sendText(senderPhone, WHATSAPP_MESSAGES.aiOutageFallback());
+          return;
+        }
+        const analysis = await salesAnalysisService.analyzeBusinessSales({
+          businessId: activeBusiness.business_id,
+          businessType: activeBusiness.business_type,
+          period: intentResult.period ?? '7d',
+        });
+        const reportBody = WHATSAPP_MESSAGES.salesAnalysisReport(
+          activeBusiness.business_name,
+          analysis,
+        );
+        await whatsappClient.sendText(
+          senderPhone,
+          voiceTranscript
+            ? WHATSAPP_MESSAGES.withTranscriptPreview(voiceTranscript, reportBody)
+            : reportBody,
         );
         return;
       }

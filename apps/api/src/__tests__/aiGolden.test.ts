@@ -910,6 +910,40 @@ const GOLDEN_DATASET: GoldenCase[] = [
       confidence: 0.94,
     },
   },
+  // get_sales_insights — 3 cases
+  {
+    id: 73,
+    utterance: 'is hafte ka sales analysis batao',
+    expectedIntent: 'get_sales_insights',
+    simulatedModelOutput: {
+      intent: 'get_sales_insights',
+      period: '7d',
+      focus: 'overall',
+      confidence: 0.95,
+    },
+  },
+  {
+    id: 74,
+    utterance: 'kaunsa product sabse zyada high demand mein bika is mahine',
+    expectedIntent: 'get_sales_insights',
+    simulatedModelOutput: {
+      intent: 'get_sales_insights',
+      period: '30d',
+      focus: 'products',
+      confidence: 0.93,
+    },
+  },
+  {
+    id: 75,
+    utterance: 'meri sales kaise badhayein khatabook analyse karo',
+    expectedIntent: 'get_sales_insights',
+    simulatedModelOutput: {
+      intent: 'get_sales_insights',
+      period: '7d',
+      focus: 'growth',
+      confidence: 0.92,
+    },
+  },
 ];
 
 describe('SPEC 05 Golden Test Set (65 Hinglish/Hindi utterances)', () => {
