@@ -171,6 +171,7 @@ export interface InboundProcessorDeps {
   reminderService?: ReturnType<typeof createReminderService>;
   dairyService?: ReturnType<typeof createDairyService>;
   subscriptionService?: ReturnType<typeof createSubscriptionService>;
+  createMagicLink?: (userId: string) => Promise<{ url: string; expiresAt: Date }>;
   aiProvider: AIProvider;
   mediaClient?: WhatsAppMediaClient;
   aiConfidenceThreshold?: number;
@@ -289,6 +290,32 @@ function isCustomerOptOutMessage(extracted: ExtractedInbound): boolean {
   return CUSTOMER_OPTOUT_KEYWORDS.has(normalized);
 }
 
+function isDashboardOrMagicLinkRequest(raw: string): boolean {
+  const normalized = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[?!.,।]+$/g, '')
+    .replace(/\s+/g, ' ');
+  if (!normalized) {
+    return false;
+  }
+  if (
+    /^(?:(?:mera|apna|my|new|naya|fresh|ek|please|pls|plz|bro|bhai)\s+)*(?:magic\s*link|login\s*link|dashboard\s*link|web\s*dashboard|dashboard|hisabai\s*dashboard)(?:\s+(?:do|de\s*do|bhejo|bhej\s*do|chahiye|dikhao+|dikha\s*do|kholo|khol\s*do|open\s*karo|send\s*karo|please|pls|plz))*$/i.test(
+      normalized,
+    )
+  ) {
+    return true;
+  }
+  if (
+    /^(?:send|give|get|open|show)\s+(?:me\s+)?(?:a\s+|my\s+|the\s+)?(?:magic\s*link|login\s*link|dashboard(?:\s+link)?)$/i.test(
+      normalized,
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function isWriteIntentName(intent: IntentResult['intent']): boolean {
   return (
     intent === 'add_transaction' ||
@@ -305,7 +332,8 @@ function isReadIntentName(intent: IntentResult['intent']): boolean {
     intent === 'check_balance' ||
     intent === 'get_history' ||
     intent === 'get_daily_summary' ||
-    intent === 'get_milk_summary'
+    intent === 'get_milk_summary' ||
+    intent === 'open_dashboard'
   );
 }
 
@@ -319,6 +347,7 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
     reminderService,
     dairyService,
     subscriptionService,
+    createMagicLink,
     aiProvider,
     mediaClient,
     logger,
@@ -377,6 +406,26 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
         description: b.business_type === 'dairy' ? 'Dairy' : 'Kirana / Shop',
       })),
     });
+  }
+
+  async function sendDashboardMagicLink(params: {
+    senderPhone: string;
+    userId: string;
+    businessName: string;
+    voiceTranscript?: string | null;
+  }): Promise<void> {
+    if (!createMagicLink) {
+      logger?.error('Magic link service is not configured on WhatsApp processor');
+      await whatsappClient.sendText(params.senderPhone, WHATSAPP_MESSAGES.magicLinkFailure());
+      return;
+    }
+
+    const { url } = await createMagicLink(params.userId);
+    const reply = WHATSAPP_MESSAGES.dashboardMagicLink(params.businessName, url);
+    const body = params.voiceTranscript
+      ? WHATSAPP_MESSAGES.withTranscriptPreview(params.voiceTranscript, reply)
+      : reply;
+    await whatsappClient.sendText(params.senderPhone, body);
   }
 
   async function markMessageStatus(
@@ -833,6 +882,16 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
         } else {
           await sendBusinessChooser(senderPhone, memberships);
         }
+        return;
+      }
+
+      case 'open_dashboard': {
+        await sendDashboardMagicLink({
+          senderPhone,
+          userId: activeBusiness.user_id,
+          businessName: activeBusiness.business_name,
+          voiceTranscript,
+        });
         return;
       }
 
@@ -1588,6 +1647,20 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
       }
 
       if (!activeBusiness) {
+        if (
+          extracted.kind === 'text' &&
+          isDashboardOrMagicLinkRequest(extracted.value) &&
+          memberships[0] &&
+          memberships.some((m) => m.business_status !== 'suspended')
+        ) {
+          await sendDashboardMagicLink({
+            senderPhone,
+            userId: memberships[0].user_id,
+            businessName: 'HisabAI',
+          });
+          await markMessageStatus(msg.id, 'done');
+          return;
+        }
         await upsertConversationState(senderPhone, null, null, null);
         await sendBusinessChooser(senderPhone, memberships);
         await markMessageStatus(msg.id, 'done');
@@ -2138,12 +2211,26 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
           extracted.kind === 'text' ? extracted.value : (extracted.title ?? extracted.value);
       }
 
-      // Quick static menu shortcut without requiring AI tokens if exact "menu"/"help"
+      // Quick static menu / magic-link shortcuts without requiring AI tokens
       if (/^(menu|help|madad)$/i.test(messageForAI.trim())) {
         await whatsappClient.sendText(
           senderPhone,
           WHATSAPP_MESSAGES.menu(activeBusiness.business_name, memberships.length >= 2),
         );
+        await markMessageStatus(msg.id, 'done', { businessId: resolvedBusinessId });
+        return;
+      }
+
+      if (isDashboardOrMagicLinkRequest(messageForAI)) {
+        await sendDashboardMagicLink({
+          senderPhone,
+          userId: activeBusiness.user_id,
+          businessName: activeBusiness.business_name,
+          voiceTranscript,
+        });
+        if (waSoftWarning) {
+          await whatsappClient.sendText(senderPhone, waSoftWarning);
+        }
         await markMessageStatus(msg.id, 'done', { businessId: resolvedBusinessId });
         return;
       }

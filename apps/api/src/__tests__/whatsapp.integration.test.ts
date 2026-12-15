@@ -770,4 +770,116 @@ describe('WhatsApp Cloud API webhook & end-to-end flow integration', () => {
     );
     expect(customersRes.rows).toHaveLength(1);
   });
+
+  it('sends a valid magic link when user asks for magic link or dashboard (direct shortcut & AI open_dashboard intent)', async () => {
+    const phoneDigits = `9198${Math.floor(10000000 + Math.random() * 89999999)}`;
+    const phoneE164 = `+${phoneDigits}`;
+    const { data: userData } = await supabaseAdmin.auth.admin.createUser({
+      phone: phoneE164,
+      phone_confirm: true,
+      email: phoneToInternalEmail(phoneE164),
+      email_confirm: true,
+    });
+    const userId = userData.user!.id;
+    const bizId = crypto.randomUUID();
+
+    await pool.query(
+      `INSERT INTO public.users_profile (id, phone_e164, name, language)
+       VALUES ($1, $2, 'Dashboard Owner', 'hinglish')`,
+      [userId, phoneE164],
+    );
+    await pool.query(
+      `INSERT INTO public.businesses (id, name, business_type, status)
+       VALUES ($1, 'Adhikari Kirana', 'shopkeeper', 'trial')`,
+      [bizId],
+    );
+    await pool.query(
+      `INSERT INTO public.business_members (business_id, user_id, role, status)
+       VALUES ($1, $2, 'owner', 'active')`,
+      [bizId, userId],
+    );
+
+    const recorder = createRecordingWhatsAppClient();
+    let processorRef: ReturnType<typeof createInboundWhatsAppProcessor> | undefined;
+    let aiExtractCalls = 0;
+    const aiProvider: AIProvider = {
+      async extractIntent(input): Promise<IntentResult> {
+        aiExtractCalls += 1;
+        if (input.message.toLowerCase().includes('portal')) {
+          return {
+            intent: 'open_dashboard',
+            confidence: 0.96,
+          };
+        }
+        return { intent: 'unknown', confidence: 0.2 };
+      },
+      async transcribe(): Promise<string> {
+        return 'hisab';
+      },
+    };
+
+    const app = createApp({
+      env,
+      pool,
+      whatsappClient: recorder.client,
+      aiProvider,
+      mediaClient: createTestMediaClient(),
+      exchangeUserForSession: async () => ({
+        accessToken: 'test-access-token',
+        refreshToken: 'test-refresh-token',
+      }),
+      onWebhookProcessorReady: (p) => {
+        processorRef = p;
+      },
+    });
+
+    async function sendSignedText(text: string) {
+      const body = buildWebhookBody({
+        fromDigits: phoneDigits,
+        messageId: `wamid.magic.${crypto.randomUUID()}`,
+        message: { type: 'text', text: { body: text } },
+      });
+      const sig = computeMetaSignature(Buffer.from(body, 'utf8'), env.WHATSAPP_APP_SECRET);
+      const res = await request(app)
+        .post('/api/webhooks/whatsapp')
+        .set('Content-Type', 'application/json')
+        .set('X-Hub-Signature-256', sig)
+        .send(body);
+      expect(res.status).toBe(200);
+      await processorRef!.waitForIdle();
+    }
+
+    // 1. Direct Hinglish shortcut: "magic link do"
+    await sendSignedText('magic link do');
+    const firstReply = recorder.sent.at(-1);
+    expect(firstReply?.kind).toBe('text');
+    expect(aiExtractCalls).toBe(0);
+    if (firstReply?.kind === 'text') {
+      expect(firstReply.body).toContain('Adhikari Kirana');
+      expect(firstReply.body).toContain(`${env.API_PUBLIC_URL}/api/auth/magic-link/`);
+      const token = firstReply.body.split('/api/auth/magic-link/')[1]?.trim();
+      expect(token).toBeTruthy();
+      const consumeRes = await request(app).get(`/api/auth/magic-link/${token}`);
+      expect(consumeRes.status).toBe(302);
+      expect(consumeRes.headers['location']).toContain(env.WEB_APP_URL);
+    }
+
+    // 2. Direct Hinglish shortcut: "dashboard dikhaoo"
+    await sendSignedText('dashboard dikhaoo');
+    const secondReply = recorder.sent.at(-1);
+    expect(secondReply?.kind).toBe('text');
+    expect(aiExtractCalls).toBe(0);
+    if (secondReply?.kind === 'text') {
+      expect(secondReply.body).toContain(`${env.API_PUBLIC_URL}/api/auth/magic-link/`);
+    }
+
+    // 3. Natural conversational phrase via AI open_dashboard intent
+    await sendSignedText('bhai mujhe web portal kholna hai link bhej do');
+    const thirdReply = recorder.sent.at(-1);
+    expect(thirdReply?.kind).toBe('text');
+    expect(aiExtractCalls).toBe(1);
+    if (thirdReply?.kind === 'text') {
+      expect(thirdReply.body).toContain(`${env.API_PUBLIC_URL}/api/auth/magic-link/`);
+    }
+  });
 });

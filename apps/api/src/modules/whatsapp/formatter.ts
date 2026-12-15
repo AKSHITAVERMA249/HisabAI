@@ -41,9 +41,14 @@ export const WHATSAPP_MESSAGES = {
         '- "Ramesh ka balance kitna hai" — baaki dekhein',
         '- "Ramesh ka khata dikhao" — statement dekhein',
         '- "aaj ka hisab" — aaj ki report dekhein',
+        '- "dashboard dikhao" ya "magic link do" — web dashboard login link paayein',
         '- Khata register/parchi ki photo bhejein — entries scan karein',
       ].join('\n') + switchHint
     );
+  },
+
+  dashboardMagicLink(businessName: string, magicLinkUrl: string): string {
+    return `*${businessName}* ka dashboard kholne ke liye yeh login link use karein (15 min valid, single-use):\n${magicLinkUrl}`;
   },
 
   chooseBusinessPrompt(): string {
@@ -356,6 +361,10 @@ export const WHATSAPP_MESSAGES = {
 
   friendlyFailure(): string {
     return 'Maaf kijiye, abhi hisab save karne mein dikkat aayi. Koi entry save nahi hui hai — kripya thodi der baad dubara koshish karein.';
+  },
+
+  magicLinkFailure(): string {
+    return 'Maaf kijiye, abhi dashboard login link banane mein dikkat aayi. Kripya thodi der baad dubara koshish karein.';
   },
 
   photoUnreadable(): string {

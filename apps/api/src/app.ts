@@ -222,6 +222,7 @@ export function createApp(deps: CreateAppDeps): Express {
       reminderService,
       dairyService,
       subscriptionService,
+      createMagicLink: magicLinkService.createMagicLink,
       aiProvider,
       mediaClient,
       aiConfidenceThreshold: env.AI_CONFIDENCE_THRESHOLD,

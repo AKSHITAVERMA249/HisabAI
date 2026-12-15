@@ -64,6 +64,7 @@ const GEMINI_INTENT_RESPONSE_SCHEMA = {
         'switch_business',
         'add_milk_record',
         'get_milk_summary',
+        'open_dashboard',
         'unknown',
       ],
     },

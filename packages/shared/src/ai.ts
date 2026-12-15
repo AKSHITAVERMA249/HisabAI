@@ -137,6 +137,13 @@ export const GetMilkSummaryIntentSchema = z.object({
   clarification_question: ClarificationQuestionSchema,
 });
 
+export const OpenDashboardIntentSchema = z.object({
+  intent: z.literal('open_dashboard'),
+  confidence: ConfidenceSchema,
+  missing_fields: MissingFieldsSchema,
+  clarification_question: ClarificationQuestionSchema,
+});
+
 export const UnknownIntentSchema = z.object({
   intent: z.literal('unknown'),
   confidence: ConfidenceSchema,
@@ -156,6 +163,7 @@ export const IntentResultSchema = z.discriminatedUnion('intent', [
   SwitchBusinessIntentSchema,
   AddMilkRecordIntentSchema,
   GetMilkSummaryIntentSchema,
+  OpenDashboardIntentSchema,
   UnknownIntentSchema,
 ]);
 

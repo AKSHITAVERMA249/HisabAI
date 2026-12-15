@@ -882,6 +882,34 @@ const GOLDEN_DATASET: GoldenCase[] = [
       confidence: 0.95,
     },
   },
+  // open_dashboard — 3 cases
+  {
+    id: 70,
+    utterance: 'magic link do',
+    expectedIntent: 'open_dashboard',
+    simulatedModelOutput: {
+      intent: 'open_dashboard',
+      confidence: 0.98,
+    },
+  },
+  {
+    id: 71,
+    utterance: 'dashboard dikhaoo',
+    expectedIntent: 'open_dashboard',
+    simulatedModelOutput: {
+      intent: 'open_dashboard',
+      confidence: 0.97,
+    },
+  },
+  {
+    id: 72,
+    utterance: 'bhai mujhe web portal par khata kholna hai login link bhejo',
+    expectedIntent: 'open_dashboard',
+    simulatedModelOutput: {
+      intent: 'open_dashboard',
+      confidence: 0.94,
+    },
+  },
 ];
 
 describe('SPEC 05 Golden Test Set (65 Hinglish/Hindi utterances)', () => {
