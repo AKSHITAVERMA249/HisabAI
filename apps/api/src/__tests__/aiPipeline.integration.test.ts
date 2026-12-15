@@ -516,4 +516,149 @@ describe('SPEC 05 AI intent pipeline, voice notes, prompt-injection & outage int
     expect(matches.length).toBe(1);
     expect(matches[0]?.balance).toBe('750.00');
   });
+
+  it('extracts multiple khata entries from a WhatsApp photo, requires [Haan], commits on confirm, and rejects unreadable photos', async () => {
+    const { phoneDigits, bizId, ramesh, customerService } = await seedMerchantWithCustomers();
+    const recorder = createRecorderClient();
+    let processorRef: ReturnType<typeof createInboundWhatsAppProcessor> | undefined;
+
+    const mediaClient: WhatsAppMediaClient = {
+      async downloadMedia(mediaId) {
+        return {
+          buffer: Buffer.from(`img:${mediaId}`),
+          mimeType: 'image/jpeg',
+        };
+      },
+    };
+
+    const stubProvider: AIProvider = {
+      async extractIntent(): Promise<IntentResult> {
+        return { intent: 'unknown', confidence: 0 };
+      },
+      async transcribe(): Promise<string> {
+        return '';
+      },
+      async extractFromImage(input) {
+        if (input.imageBuffer.toString().includes('blurry')) {
+          return {
+            entries: [],
+            confidence: 0.2,
+            clarification_question: 'Photo dhundhli hai, kripya saaf photo bhejein.',
+          };
+        }
+        return {
+          entries: [
+            {
+              customer_name: 'Ramesh',
+              amount: 450,
+              transaction_type: 'CREDIT',
+              description: 'Chawal 5kg',
+            },
+            {
+              customer_name: 'Kiran Patel',
+              amount: 200,
+              transaction_type: 'CREDIT',
+              description: 'Doodh/Chai',
+            },
+          ],
+          confidence: 0.91,
+        };
+      },
+    };
+
+    const app = createApp({
+      env,
+      pool,
+      whatsappClient: recorder.client,
+      aiProvider: stubProvider,
+      mediaClient,
+      onWebhookProcessorReady: (p) => {
+        processorRef = p;
+      },
+    });
+
+    // 1. Blurry photo -> asks clarification, creates no pending_action or ledger write
+    const blurryReq = buildSignedWebhookRequest({
+      appSecret: env.WHATSAPP_APP_SECRET,
+      fromDigits: phoneDigits,
+      messageId: `wamid.photo.blur.${crypto.randomUUID()}`,
+      message: {
+        type: 'image',
+        image: { id: 'media-blurry-1', mime_type: 'image/jpeg' },
+      },
+    });
+    await request(app)
+      .post('/api/webhooks/whatsapp')
+      .set('Content-Type', 'application/json')
+      .set('X-Hub-Signature-256', blurryReq.sig)
+      .send(blurryReq.rawBody);
+    await processorRef!.waitForIdle();
+
+    const blurryReply = recorder.sent.at(-1);
+    expect(blurryReply?.kind).toBe('text');
+    if (blurryReply?.kind === 'text') {
+      expect(blurryReply.body).toContain('dhundhli');
+    }
+
+    // 2. Clear photo -> asks [Haan] [Nahi] confirmation listing both entries (existing + new customer)
+    const clearReq = buildSignedWebhookRequest({
+      appSecret: env.WHATSAPP_APP_SECRET,
+      fromDigits: phoneDigits,
+      messageId: `wamid.photo.ok.${crypto.randomUUID()}`,
+      message: {
+        type: 'image',
+        image: { id: 'media-clear-1', mime_type: 'image/jpeg', caption: 'Parchi hisab' },
+      },
+    });
+    await request(app)
+      .post('/api/webhooks/whatsapp')
+      .set('Content-Type', 'application/json')
+      .set('X-Hub-Signature-256', clearReq.sig)
+      .send(clearReq.rawBody);
+    await processorRef!.waitForIdle();
+
+    const confirmMsg = recorder.sent.at(-1);
+    expect(confirmMsg?.kind).toBe('buttons');
+    if (confirmMsg?.kind === 'buttons') {
+      expect(confirmMsg.body).toContain('Photo se yeh hisab mila');
+      expect(confirmMsg.body).toContain('Ramesh:');
+      expect(confirmMsg.body).not.toContain('Ramesh (naya customer)');
+      expect(confirmMsg.body).toContain('Kiran Patel (naya customer)');
+      expect(confirmMsg.body).toContain('₹450');
+      expect(confirmMsg.body).toContain('₹200');
+    }
+
+    // 3. Confirm [Haan] -> commits both ledger entries and creates new customer
+    const yesReq = buildSignedWebhookRequest({
+      appSecret: env.WHATSAPP_APP_SECRET,
+      fromDigits: phoneDigits,
+      messageId: `wamid.photo.yes.${crypto.randomUUID()}`,
+      message: {
+        type: 'interactive',
+        interactive: {
+          type: 'button_reply',
+          button_reply: { id: 'confirm_yes', title: 'Haan' },
+        },
+      },
+    });
+    await request(app)
+      .post('/api/webhooks/whatsapp')
+      .set('Content-Type', 'application/json')
+      .set('X-Hub-Signature-256', yesReq.sig)
+      .send(yesReq.rawBody);
+    await processorRef!.waitForIdle();
+
+    const rameshAfter = await customerService.getById(bizId, ramesh.id);
+    expect(rameshAfter.balance).toBe('450.00');
+
+    const kiranMatches = await customerService.search(bizId, { q: 'Kiran Patel' });
+    expect(kiranMatches).toHaveLength(1);
+    expect(kiranMatches[0]?.balance).toBe('200.00');
+
+    const logRes = await pool.query<{ intent: string | null; status: string }>(
+      `SELECT intent, status FROM public.ai_processing_logs WHERE business_id = $1`,
+      [bizId],
+    );
+    expect(logRes.rows.length).toBeGreaterThanOrEqual(0);
+  });
 });

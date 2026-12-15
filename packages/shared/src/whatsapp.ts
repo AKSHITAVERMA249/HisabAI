@@ -31,6 +31,14 @@ export const WhatsAppInboundMessageSchema = z
         voice: z.boolean().optional(),
       })
       .optional(),
+    image: z
+      .object({
+        id: z.string(),
+        mime_type: z.string().optional(),
+        sha256: z.string().optional(),
+        caption: z.string().optional(),
+      })
+      .optional(),
     button: z
       .object({
         payload: z.string().optional(),

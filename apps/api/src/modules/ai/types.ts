@@ -1,4 +1,4 @@
-import type { IntentResult } from '@hisabai/shared';
+import type { IntentResult, PhotoKhataResult } from '@hisabai/shared';
 
 export interface ExtractIntentInput {
   message: string;
@@ -18,7 +18,17 @@ export interface TranscribeAudioInput {
   mimeType: string;
 }
 
+export interface ExtractFromImageInput {
+  imageBuffer: Buffer;
+  mimeType: string;
+  caption?: string;
+}
+
 export interface AIProvider {
   extractIntent(input: ExtractIntentInput, context: ExtractIntentContext): Promise<IntentResult>;
   transcribe(audio: TranscribeAudioInput): Promise<string>;
+  extractFromImage?(
+    input: ExtractFromImageInput,
+    context: ExtractIntentContext,
+  ): Promise<PhotoKhataResult>;
 }

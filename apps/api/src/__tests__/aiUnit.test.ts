@@ -250,4 +250,82 @@ describe('GeminiProvider, Hindi numbers & WhatsApp media client unit tests', () 
     });
     expect(transcript).toBe('Ramesh ko paanch sau udhaar likh do');
   });
+
+  it('extracts structured khata entries from image via GeminiProvider without leaking tenant IDs', async () => {
+    const logged: Array<{ intent: string | null; status: string }> = [];
+    let capturedBody: Record<string, unknown> | undefined;
+
+    const imageFetch: typeof fetch = vi.fn(async (_url, init) => {
+      capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      entries: [
+                        {
+                          customer_name: 'Ramesh',
+                          amount: 500,
+                          transaction_type: 'CREDIT',
+                          description: 'Chini 2kg',
+                        },
+                        {
+                          customer_name: 'Suresh',
+                          amount: 300,
+                          transaction_type: 'PAYMENT',
+                          description: null,
+                        },
+                      ],
+                      confidence: 0.92,
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+          usageMetadata: { promptTokenCount: 310, candidatesTokenCount: 48 },
+        }),
+        { status: 200 },
+      );
+    });
+
+    const provider = createGeminiProvider({
+      env: {
+        GEMINI_API_KEY: 'test-gemini-key',
+        GEMINI_MODEL: 'gemini-2.5-flash',
+        GEMINI_API_BASE_URL: 'https://generativelanguage.googleapis.com',
+      },
+      aiLogService: {
+        async record(entry) {
+          logged.push({ intent: entry.intent, status: entry.status });
+        },
+      },
+      fetchImpl: imageFetch,
+    });
+
+    const bizId = '22222222-2222-4222-8222-222222222222';
+    const result = await runWithAIBusinessContext(bizId, () =>
+      provider.extractFromImage!(
+        {
+          imageBuffer: Buffer.from('fake-jpeg-bytes'),
+          mimeType: 'image/jpeg',
+          caption: 'Aaj ka register',
+        },
+        { customerNames: ['Ramesh', 'Suresh'] },
+      ),
+    );
+
+    expect(result.entries).toHaveLength(2);
+    expect(result.entries[0]).toMatchObject({
+      customer_name: 'Ramesh',
+      amount: 500,
+      transaction_type: 'CREDIT',
+    });
+    expect(JSON.stringify(capturedBody)).not.toContain(bizId);
+    expect(JSON.stringify(capturedBody)).toContain('image/jpeg');
+    expect(logged).toEqual([{ intent: 'photo_extract', status: 'success' }]);
+  });
 });

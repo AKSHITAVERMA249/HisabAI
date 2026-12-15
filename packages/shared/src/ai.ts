@@ -161,3 +161,19 @@ export const IntentResultSchema = z.discriminatedUnion('intent', [
 
 export type IntentName = IntentResult['intent'];
 export type IntentResult = z.infer<typeof IntentResultSchema>;
+
+export const PhotoKhataEntrySchema = z.object({
+  customer_name: NullableStringSchema,
+  amount: OptionalAmountSchema,
+  transaction_type: z.enum(['CREDIT', 'PAYMENT', 'SALE']).default('CREDIT'),
+  description: NullableStringSchema,
+});
+
+export const PhotoKhataResultSchema = z.object({
+  entries: z.array(PhotoKhataEntrySchema).max(20).default([]),
+  confidence: ConfidenceSchema,
+  clarification_question: ClarificationQuestionSchema,
+});
+
+export type PhotoKhataEntry = z.infer<typeof PhotoKhataEntrySchema>;
+export type PhotoKhataResult = z.infer<typeof PhotoKhataResultSchema>;

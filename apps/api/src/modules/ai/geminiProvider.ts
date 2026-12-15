@@ -1,4 +1,9 @@
-import { IntentResultSchema, type IntentResult } from '@hisabai/shared';
+import {
+  IntentResultSchema,
+  PhotoKhataResultSchema,
+  type IntentResult,
+  type PhotoKhataResult,
+} from '@hisabai/shared';
 import type { ApiEnv } from '../../config/env.js';
 import type { Logger } from '../../lib/logger.js';
 import {
@@ -7,12 +12,14 @@ import {
   type AIProcessingLogStatus,
 } from './aiLogService.js';
 import {
+  IMAGE_EXTRACT_SYSTEM_PROMPT_V1,
   INTENT_PROMPT_VERSION,
   INTENT_SYSTEM_PROMPT_V1,
   TRANSCRIBE_SYSTEM_PROMPT_V1,
 } from './prompts/intent-v1.js';
 import type {
   AIProvider,
+  ExtractFromImageInput,
   ExtractIntentContext,
   ExtractIntentInput,
   TranscribeAudioInput,
@@ -101,6 +108,28 @@ const GEMINI_INTENT_RESPONSE_SCHEMA = {
     clarification_question: { type: 'STRING', nullable: true },
   },
   required: ['intent', 'confidence'],
+};
+
+const GEMINI_IMAGE_RESPONSE_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    entries: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          customer_name: { type: 'STRING', nullable: true },
+          amount: { type: 'NUMBER', nullable: true },
+          transaction_type: { type: 'STRING', enum: ['CREDIT', 'PAYMENT', 'SALE'] },
+          description: { type: 'STRING', nullable: true },
+        },
+        required: ['transaction_type'],
+      },
+    },
+    confidence: { type: 'NUMBER' },
+    clarification_question: { type: 'STRING', nullable: true },
+  },
+  required: ['entries', 'confidence'],
 };
 
 function stripNullOptionalFields(raw: unknown): unknown {
@@ -222,6 +251,43 @@ export function createGeminiProvider(deps: GeminiProviderDeps): AIProvider {
         temperature: 0.1,
         responseMimeType: 'application/json',
         responseSchema: GEMINI_INTENT_RESPONSE_SCHEMA,
+      },
+    };
+  }
+
+  function buildImageRequestBody(
+    input: ExtractFromImageInput,
+    context: ExtractIntentContext,
+    retryHint?: string,
+  ): Record<string, unknown> {
+    const contextText = JSON.stringify({
+      caption: input.caption ?? null,
+      candidate_customer_names: context.customerNames,
+      ...(retryHint ? { validation_retry_note: retryHint } : {}),
+    });
+
+    return {
+      systemInstruction: {
+        parts: [{ text: IMAGE_EXTRACT_SYSTEM_PROMPT_V1 }],
+      },
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              inlineData: {
+                mimeType: input.mimeType,
+                data: input.imageBuffer.toString('base64'),
+              },
+            },
+            { text: contextText },
+          ],
+        },
+      ],
+      generationConfig: {
+        temperature: 0.1,
+        responseMimeType: 'application/json',
+        responseSchema: GEMINI_IMAGE_RESPONSE_SCHEMA,
       },
     };
   }
@@ -362,6 +428,92 @@ export function createGeminiProvider(deps: GeminiProviderDeps): AIProvider {
           intent: 'transcribe',
           inputTokens: null,
           outputTokens: null,
+          status: 'error',
+          latencyMs: performance.now() - startedAt,
+        });
+        throw err;
+      }
+    },
+
+    async extractFromImage(
+      input: ExtractFromImageInput,
+      context: ExtractIntentContext,
+    ): Promise<PhotoKhataResult> {
+      const startedAt = performance.now();
+      let totalInputTokens = 0;
+      let totalOutputTokens = 0;
+      let hasTokenData = false;
+
+      try {
+        const first = await callGemini(buildImageRequestBody(input, context));
+        if (first.inputTokens !== null) {
+          totalInputTokens += first.inputTokens;
+          hasTokenData = true;
+        }
+        if (first.outputTokens !== null) {
+          totalOutputTokens += first.outputTokens;
+          hasTokenData = true;
+        }
+
+        try {
+          const validated = PhotoKhataResultSchema.parse(JSON.parse(first.text));
+          await logCall({
+            intent: 'photo_extract',
+            inputTokens: hasTokenData ? totalInputTokens : null,
+            outputTokens: hasTokenData ? totalOutputTokens : null,
+            status: 'success',
+            latencyMs: performance.now() - startedAt,
+          });
+          return validated;
+        } catch (firstErr) {
+          logger?.warn({ err: firstErr }, 'Gemini image output failed validation; retrying once');
+          const retry = await callGemini(
+            buildImageRequestBody(
+              input,
+              context,
+              'Previous JSON output failed schema validation. Return strict valid JSON matching the schema only.',
+            ),
+          );
+          if (retry.inputTokens !== null) {
+            totalInputTokens += retry.inputTokens;
+            hasTokenData = true;
+          }
+          if (retry.outputTokens !== null) {
+            totalOutputTokens += retry.outputTokens;
+            hasTokenData = true;
+          }
+
+          try {
+            const retryValidated = PhotoKhataResultSchema.parse(JSON.parse(retry.text));
+            await logCall({
+              intent: 'photo_extract',
+              inputTokens: hasTokenData ? totalInputTokens : null,
+              outputTokens: hasTokenData ? totalOutputTokens : null,
+              status: 'retry_success',
+              latencyMs: performance.now() - startedAt,
+            });
+            return retryValidated;
+          } catch {
+            await logCall({
+              intent: 'photo_extract',
+              inputTokens: hasTokenData ? totalInputTokens : null,
+              outputTokens: hasTokenData ? totalOutputTokens : null,
+              status: 'validation_failed',
+              latencyMs: performance.now() - startedAt,
+            });
+            return {
+              entries: [],
+              confidence: 0,
+              clarification_question:
+                'Photo se hisab saaf samajh nahi aaya. Kripya thodi saaf photo bhejein ya text mein likhein.',
+            };
+          }
+        }
+      } catch (err) {
+        await logCall({
+          intent: 'photo_extract',
+          inputTokens: hasTokenData ? totalInputTokens : null,
+          outputTokens: hasTokenData ? totalOutputTokens : null,
           status: 'error',
           latencyMs: performance.now() - startedAt,
         });

@@ -8,7 +8,7 @@ export interface DownloadedMedia {
 }
 
 export interface WhatsAppMediaClient {
-  downloadMedia(mediaId: string): Promise<DownloadedMedia>;
+  downloadMedia(mediaId: string, defaultMimeType?: string): Promise<DownloadedMedia>;
 }
 
 export interface MediaClientDeps {
@@ -21,7 +21,7 @@ export function createWhatsAppMediaClient(deps: MediaClientDeps): WhatsAppMediaC
   const fetchFn = deps.fetchImpl ?? fetch;
 
   return {
-    async downloadMedia(mediaId: string): Promise<DownloadedMedia> {
+    async downloadMedia(mediaId: string, defaultMimeType = 'audio/ogg'): Promise<DownloadedMedia> {
       const metadataUrl = `${env.WHATSAPP_API_BASE_URL}/${env.WHATSAPP_API_VERSION}/${encodeURIComponent(mediaId)}`;
       const metaResponse = await fetchFn(metadataUrl, {
         method: 'GET',
@@ -63,7 +63,7 @@ export function createWhatsAppMediaClient(deps: MediaClientDeps): WhatsAppMediaC
       const mimeType =
         typeof metaJson.mime_type === 'string' && metaJson.mime_type.length > 0
           ? metaJson.mime_type.split(';')[0]!.trim()
-          : 'audio/ogg';
+          : defaultMimeType;
 
       return {
         buffer: Buffer.from(arrayBuf),

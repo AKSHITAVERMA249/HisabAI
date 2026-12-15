@@ -99,6 +99,22 @@ const PendingConfirmMilkSchema = z.object({
   ),
 });
 
+const PendingConfirmPhotoEntriesSchema = z.object({
+  kind: z.literal('confirm_photo_entries'),
+  business_id: z.string().uuid(),
+  entries: z.array(
+    z.object({
+      transaction_type: z.enum(['CREDIT', 'PAYMENT', 'SALE']),
+      customer_id: z.string().uuid().nullable(),
+      customer_name: z.string().nullable(),
+      create_customer: z.boolean().default(false),
+      amount: z.string(),
+      description: z.string().nullable().optional(),
+      idempotency_key: z.string(),
+    }),
+  ),
+});
+
 const PendingSelectCustomerSchema = z.object({
   kind: z.literal('select_customer'),
   next_kind: z.enum(['tx', 'history', 'update', 'reminder']),
@@ -124,6 +140,7 @@ const PendingActionSchema = z.discriminatedUnion('kind', [
   PendingConfirmUpdateCustomerSchema,
   PendingConfirmSendReminderSchema,
   PendingConfirmMilkSchema,
+  PendingConfirmPhotoEntriesSchema,
   PendingSelectCustomerSchema,
 ]);
 
@@ -176,6 +193,7 @@ type ExtractedInbound =
   | { kind: 'button'; value: string; title?: string; contentReference: string }
   | { kind: 'list'; value: string; title?: string; contentReference: string }
   | { kind: 'audio'; mediaId: string; contentReference: string }
+  | { kind: 'image'; mediaId: string; caption?: string; contentReference: string }
   | { kind: 'unsupported'; contentReference: string };
 
 function extractInboundContent(msg: WhatsAppInboundMessage): ExtractedInbound {
@@ -218,6 +236,15 @@ function extractInboundContent(msg: WhatsAppInboundMessage): ExtractedInbound {
       kind: 'audio',
       mediaId: msg.audio.id,
       contentReference: `audio:${msg.audio.id}`,
+    };
+  }
+
+  if (msg.type === 'image' && msg.image) {
+    return {
+      kind: 'image',
+      mediaId: msg.image.id,
+      caption: msg.image.caption,
+      contentReference: `image:${msg.image.id}`,
     };
   }
 
@@ -605,6 +632,75 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
       return {
         businessId: verified.business_id,
         replyText: WHATSAPP_MESSAGES.milkRecordsSaved(savedItems),
+      };
+    }
+
+    if (pending.kind === 'confirm_photo_entries') {
+      const createdCustomersByKey = new Map<string, { id: string; name: string }>();
+      const savedItems: Array<{
+        customerName: string | null;
+        actionType: 'CREDIT' | 'PAYMENT' | 'SALE';
+        amount: string;
+        newBalance: string | null;
+      }> = [];
+
+      for (const entry of pending.entries) {
+        let resolvedCustomerId = entry.customer_id;
+        let resolvedCustomerName = entry.customer_name;
+
+        if (!resolvedCustomerId && entry.create_customer && entry.customer_name) {
+          const cacheKey = entry.customer_name.trim().toLowerCase();
+          const cached = createdCustomersByKey.get(cacheKey);
+          if (cached) {
+            resolvedCustomerId = cached.id;
+            resolvedCustomerName = cached.name;
+          } else {
+            const created = await customerService.create(ctx, { name: entry.customer_name });
+            resolvedCustomerId = created.id;
+            resolvedCustomerName = created.name;
+            createdCustomersByKey.set(cacheKey, { id: created.id, name: created.name });
+          }
+        }
+
+        let txResult;
+        switch (entry.transaction_type) {
+          case 'CREDIT':
+            txResult = await ledgerService.addCredit(ctx, {
+              customerId: resolvedCustomerId!,
+              amount: entry.amount,
+              description: entry.description ?? 'WhatsApp photo udhaar',
+              idempotencyKey: entry.idempotency_key,
+            });
+            break;
+          case 'PAYMENT':
+            txResult = await ledgerService.recordPayment(ctx, {
+              customerId: resolvedCustomerId!,
+              amount: entry.amount,
+              description: entry.description ?? 'WhatsApp photo jama',
+              idempotencyKey: entry.idempotency_key,
+            });
+            break;
+          case 'SALE':
+            txResult = await ledgerService.recordSale(ctx, {
+              customerId: resolvedCustomerId ?? undefined,
+              amount: entry.amount,
+              description: entry.description ?? 'WhatsApp photo bikri',
+              idempotencyKey: entry.idempotency_key,
+            });
+            break;
+        }
+
+        savedItems.push({
+          customerName: resolvedCustomerName,
+          actionType: entry.transaction_type,
+          amount: entry.amount,
+          newBalance: txResult.balance,
+        });
+      }
+
+      return {
+        businessId: verified.business_id,
+        replyText: WHATSAPP_MESSAGES.photoEntriesSaved(savedItems),
       };
     }
 
@@ -1431,7 +1527,7 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
         extracted.kind === 'text' && extracted.value.trim().toLowerCase() === 'naya business';
 
       if (memberships.length === 0 || isNayaBusinessCmd || additionalSessionRes.rows.length > 0) {
-        if (extracted.kind === 'audio') {
+        if (extracted.kind === 'audio' || extracted.kind === 'image') {
           await whatsappClient.sendText(
             senderPhone,
             'Onboarding ke liye kripya text mein apni dukaan ka naam likhein.',
@@ -1570,7 +1666,9 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
         if (subscriptionService) {
           const createsCustomer =
             pendingAction.kind === 'confirm_add_customer' ||
-            pendingAction.kind === 'confirm_create_and_tx';
+            pendingAction.kind === 'confirm_create_and_tx' ||
+            (pendingAction.kind === 'confirm_photo_entries' &&
+              pendingAction.entries.some((entry) => entry.create_customer));
           const decision = await subscriptionService.checkEntitlement(pendingAction.business_id, {
             kind: createsCustomer ? 'create_customer' : 'write',
           });
@@ -1735,6 +1833,264 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
           pendingAction,
           pendingExpiresAt,
         );
+      }
+
+      if (extracted.kind === 'image') {
+        if (!mediaClient || !aiProvider.extractFromImage) {
+          await whatsappClient.sendText(senderPhone, WHATSAPP_MESSAGES.aiOutageFallback());
+          await markMessageStatus(msg.id, 'failed', {
+            businessId: resolvedBusinessId,
+            error: 'Image extraction not configured',
+          });
+          return;
+        }
+
+        const namesRes = await pool.query<{ name: string }>(
+          `SELECT name
+           FROM public.customers
+           WHERE business_id = $1
+             AND archived_at IS NULL
+           ORDER BY name ASC
+           LIMIT 200`,
+          [activeBusiness.business_id],
+        );
+        const customerNames = namesRes.rows.map((r) => r.name);
+
+        let aiSoftWarning: string | null = null;
+        if (subscriptionService) {
+          const aiQuota = await subscriptionService.consumeQuota(
+            activeBusiness.business_id,
+            'ai_requests',
+          );
+          if (aiQuota.blocked100) {
+            await whatsappClient.sendText(
+              senderPhone,
+              WHATSAPP_MESSAGES.usageBlocked100('ai_requests', aiQuota.limit),
+            );
+            await markMessageStatus(msg.id, 'done', { businessId: resolvedBusinessId });
+            return;
+          }
+          if (aiQuota.warning80Triggered) {
+            aiSoftWarning = WHATSAPP_MESSAGES.usageSoftWarning80(
+              'ai_requests',
+              aiQuota.current,
+              aiQuota.limit,
+            );
+          }
+        }
+
+        let photoResult;
+        try {
+          const downloaded = await mediaClient.downloadMedia(extracted.mediaId, 'image/jpeg');
+          photoResult = await runWithAIBusinessContext(activeBusiness.business_id, () =>
+            aiProvider.extractFromImage!(
+              {
+                imageBuffer: downloaded.buffer,
+                mimeType: downloaded.mimeType,
+                caption: extracted.caption,
+              },
+              { customerNames },
+            ),
+          );
+        } catch (photoErr) {
+          logger?.error({ err: photoErr, messageId: msg.id }, 'Photo khata extraction failed');
+          await markMessageStatus(msg.id, 'failed', {
+            businessId: resolvedBusinessId,
+            error: 'Photo extraction failed',
+          });
+          await whatsappClient.sendText(senderPhone, WHATSAPP_MESSAGES.aiOutageFallback());
+          return;
+        }
+
+        if (photoResult.confidence < confidenceThreshold || photoResult.entries.length === 0) {
+          await whatsappClient.sendText(
+            senderPhone,
+            photoResult.clarification_question ?? WHATSAPP_MESSAGES.photoUnreadable(),
+          );
+          if (waSoftWarning) await whatsappClient.sendText(senderPhone, waSoftWarning);
+          if (aiSoftWarning) await whatsappClient.sendText(senderPhone, aiSoftWarning);
+          await markMessageStatus(msg.id, 'done', { businessId: resolvedBusinessId });
+          return;
+        }
+
+        const candidateEntries = photoResult.entries.slice(0, 10);
+        const resolvedEntries: Array<{
+          transaction_type: 'CREDIT' | 'PAYMENT' | 'SALE';
+          customer_id: string | null;
+          customer_name: string | null;
+          create_customer: boolean;
+          amount: string;
+          description: string | null;
+          idempotency_key: string;
+        }> = [];
+        const newCustomerNames = new Set<string>();
+
+        for (let idx = 0; idx < candidateEntries.length; idx += 1) {
+          const item = candidateEntries[idx]!;
+          const checkedAmount = validateBackendAmount(item.amount);
+          if (!checkedAmount) {
+            continue;
+          }
+
+          const rawName = item.customer_name?.trim() ?? null;
+          if (item.transaction_type !== 'SALE' && !rawName) {
+            continue;
+          }
+
+          if (item.transaction_type === 'SALE' && !rawName) {
+            resolvedEntries.push({
+              transaction_type: 'SALE',
+              customer_id: null,
+              customer_name: null,
+              create_customer: false,
+              amount: checkedAmount.formatted,
+              description: item.description?.trim() ?? null,
+              idempotency_key: `wa:${msg.id}:photo:${idx}`,
+            });
+            continue;
+          }
+
+          const matches = await customerService.search(activeBusiness.business_id, {
+            q: rawName!,
+          });
+          if (matches.length > 1) {
+            if (candidateEntries.length === 1) {
+              if (subscriptionService) {
+                const decision = await subscriptionService.checkEntitlement(
+                  activeBusiness.business_id,
+                  { kind: 'write' },
+                );
+                if (!decision.allowed) {
+                  await whatsappClient.sendText(
+                    senderPhone,
+                    WHATSAPP_MESSAGES.subscriptionExpiredWriteBlocked(activeBusiness.business_name),
+                  );
+                  await markMessageStatus(msg.id, 'done', { businessId: resolvedBusinessId });
+                  return;
+                }
+              }
+              const candidates = matches.slice(0, 10).map((m) => ({ id: m.id, name: m.name }));
+              const actionTypeForList: 'CREDIT' | 'PAYMENT' =
+                item.transaction_type === 'PAYMENT' ? 'PAYMENT' : 'CREDIT';
+              await upsertConversationState(
+                senderPhone,
+                activeBusiness.business_id,
+                {
+                  kind: 'select_customer',
+                  next_kind: 'tx',
+                  transaction_type: actionTypeForList,
+                  business_id: activeBusiness.business_id,
+                  amount: checkedAmount.formatted,
+                  description: item.description?.trim() ?? null,
+                  idempotency_key: `wa:${msg.id}:photo:0`,
+                  candidates,
+                },
+                new Date(now.getTime() + PENDING_ACTION_TTL_MS),
+              );
+              await whatsappClient.sendList(senderPhone, {
+                body: WHATSAPP_MESSAGES.selectCustomerForAction({
+                  actionLabel: `${formatInrAmount(checkedAmount.formatted)} ${actionTypeForList === 'CREDIT' ? 'udhaar' : 'jama'}`,
+                  query: rawName!,
+                }),
+                buttonText: 'Customer Chunein',
+                sectionTitle: 'Matching Customers',
+                rows: candidates.map((c) => ({ id: `cust:${c.id}`, title: c.name })),
+              });
+              await markMessageStatus(msg.id, 'done', { businessId: resolvedBusinessId });
+              return;
+            }
+
+            await whatsappClient.sendText(
+              senderPhone,
+              `"${rawName}" naam ke ${matches.length} customers hain (${matches.map((m) => m.name).join(', ')}). Kripya poora naam likh kar dubara photo bhejein.`,
+            );
+            await markMessageStatus(msg.id, 'done', { businessId: resolvedBusinessId });
+            return;
+          }
+
+          if (matches.length === 1 && matches[0]) {
+            resolvedEntries.push({
+              transaction_type: item.transaction_type,
+              customer_id: matches[0].id,
+              customer_name: matches[0].name,
+              create_customer: false,
+              amount: checkedAmount.formatted,
+              description: item.description?.trim() ?? null,
+              idempotency_key: `wa:${msg.id}:photo:${idx}`,
+            });
+          } else {
+            const normKey = rawName!.toLowerCase();
+            const isNew = !newCustomerNames.has(normKey);
+            newCustomerNames.add(normKey);
+            resolvedEntries.push({
+              transaction_type: item.transaction_type,
+              customer_id: null,
+              customer_name: rawName!,
+              create_customer: isNew,
+              amount: checkedAmount.formatted,
+              description: item.description?.trim() ?? null,
+              idempotency_key: `wa:${msg.id}:photo:${idx}`,
+            });
+          }
+        }
+
+        if (resolvedEntries.length === 0) {
+          await whatsappClient.sendText(
+            senderPhone,
+            photoResult.clarification_question ?? WHATSAPP_MESSAGES.photoUnreadable(),
+          );
+          await markMessageStatus(msg.id, 'done', { businessId: resolvedBusinessId });
+          return;
+        }
+
+        if (subscriptionService) {
+          const decision = await subscriptionService.checkEntitlement(activeBusiness.business_id, {
+            kind: resolvedEntries.some((e) => e.create_customer) ? 'create_customer' : 'write',
+          });
+          if (!decision.allowed) {
+            const blockMsg =
+              decision.reason === 'CUSTOMER_LIMIT_REACHED'
+                ? WHATSAPP_MESSAGES.customerLimitReached(decision.subscription.limits.customers)
+                : WHATSAPP_MESSAGES.subscriptionExpiredWriteBlocked(activeBusiness.business_name);
+            await whatsappClient.sendText(senderPhone, blockMsg);
+            await markMessageStatus(msg.id, 'done', { businessId: resolvedBusinessId });
+            return;
+          }
+        }
+
+        await upsertConversationState(
+          senderPhone,
+          activeBusiness.business_id,
+          {
+            kind: 'confirm_photo_entries',
+            business_id: activeBusiness.business_id,
+            entries: resolvedEntries,
+          },
+          new Date(now.getTime() + PENDING_ACTION_TTL_MS),
+        );
+
+        await whatsappClient.sendButtons(
+          senderPhone,
+          WHATSAPP_MESSAGES.confirmPhotoEntries({
+            businessName: activeBusiness.business_name,
+            items: resolvedEntries.map((entry) => ({
+              customerName: entry.customer_name,
+              createCustomer: entry.create_customer,
+              actionType: entry.transaction_type,
+              amount: entry.amount,
+              description: entry.description,
+            })),
+          }),
+          [
+            { id: 'confirm_yes', title: 'Haan' },
+            { id: 'confirm_no', title: 'Nahi' },
+          ],
+        );
+
+        if (waSoftWarning) await whatsappClient.sendText(senderPhone, waSoftWarning);
+        if (aiSoftWarning) await whatsappClient.sendText(senderPhone, aiSoftWarning);
+        await markMessageStatus(msg.id, 'done', { businessId: resolvedBusinessId });
+        return;
       }
 
       // 3. Voice note -> download & transcribe -> run same AI pipeline

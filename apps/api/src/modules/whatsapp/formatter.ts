@@ -35,12 +35,13 @@ export const WHATSAPP_MESSAGES = {
     return (
       [
         `*${businessName}* — HisabAI Menu`,
-        'Aap natural Hindi/Hinglish mein text ya voice note bhej sakte hain:',
+        'Aap natural Hindi/Hinglish mein text, voice note, ya khata ki photo bhej sakte hain:',
         '- "Ramesh ko 500 udhaar likho" — udhaar jodein',
         '- "Ramesh ne 300 jama kar diye" — payment darj karein',
         '- "Ramesh ka balance kitna hai" — baaki dekhein',
         '- "Ramesh ka khata dikhao" — statement dekhein',
         '- "aaj ka hisab" — aaj ki report dekhein',
+        '- Khata register/parchi ki photo bhejein — entries scan karein',
       ].join('\n') + switchHint
     );
   },
@@ -355,5 +356,69 @@ export const WHATSAPP_MESSAGES = {
 
   friendlyFailure(): string {
     return 'Maaf kijiye, abhi hisab save karne mein dikkat aayi. Koi entry save nahi hui hai — kripya thodi der baad dubara koshish karein.';
+  },
+
+  photoUnreadable(): string {
+    return 'Photo thodi dhundhli hai ya clear hisab nahi dikha. Kripya saaf roshni mein photo bhejein ya text mein likhein.';
+  },
+
+  confirmPhotoEntries(params: {
+    businessName: string;
+    items: Array<{
+      customerName: string | null;
+      createCustomer: boolean;
+      actionType: 'CREDIT' | 'PAYMENT' | 'SALE';
+      amount: string;
+      description?: string | null;
+    }>;
+  }): string {
+    const labelMap = {
+      CREDIT: 'udhaar',
+      PAYMENT: 'jama',
+      SALE: 'cash bikri',
+    } as const;
+    const lines = params.items.map((item, idx) => {
+      const target = item.customerName
+        ? `${item.customerName}${item.createCustomer ? ' (naya customer)' : ''}`
+        : 'Cash Bikri';
+      const note = item.description ? ` (${item.description})` : '';
+      return `${idx + 1}. ${target}: ${formatInrAmount(item.amount)} ${labelMap[item.actionType]}${note}`;
+    });
+    return [
+      `*${params.businessName}* — Photo se yeh hisab mila:`,
+      ...lines,
+      '',
+      'Save karun?',
+    ].join('\n');
+  },
+
+  photoEntriesSaved(
+    items: Array<{
+      customerName: string | null;
+      actionType: 'CREDIT' | 'PAYMENT' | 'SALE';
+      amount: string;
+      newBalance: string | null;
+    }>,
+  ): string {
+    const labelMap = {
+      CREDIT: 'udhaar',
+      PAYMENT: 'jama',
+      SALE: 'cash bikri',
+    } as const;
+    if (items.length === 1 && items[0]) {
+      const single = items[0];
+      return this.transactionSaved({
+        actionType: single.actionType,
+        customerName: single.customerName,
+        amount: single.amount,
+        newBalance: single.newBalance,
+      });
+    }
+    const lines = items.map((item, idx) => {
+      const target = item.customerName ?? 'Cash Bikri';
+      const bal = item.newBalance !== null ? ` (Baaki: ${formatInrAmount(item.newBalance)})` : '';
+      return `${idx + 1}. ${target}: ${formatInrAmount(item.amount)} ${labelMap[item.actionType]}${bal}`;
+    });
+    return [`Done! Photo se ${items.length} entries save ho gayi:`, ...lines].join('\n');
   },
 } as const;
