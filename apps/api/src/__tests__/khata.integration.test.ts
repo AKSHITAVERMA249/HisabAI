@@ -326,6 +326,59 @@ describe('Core khata engine live Supabase integration', () => {
     expect(names.length).toBeGreaterThanOrEqual(2);
   });
 
+  it('preserves customer search ranking, fuzzy matches, phone matches, and balance pagination', async () => {
+    const customers = request(app);
+    const create = async (name: string, phone?: string) => {
+      const res = await customers
+        .post('/api/customers')
+        .set('Authorization', `Bearer ${ownerA.accessToken}`)
+        .set('X-Business-Id', businessAId)
+        .send({ name, phone });
+      expect(res.status).toBe(201);
+      return res.body.customer.id as string;
+    };
+    const prefix = await create('Narinder Kumar');
+    const exact = await create('Narinder Ji', '+919876023458');
+    await create('Asha');
+    const credit = await customers
+      .post('/api/transactions')
+      .set('Authorization', `Bearer ${ownerA.accessToken}`)
+      .set('X-Business-Id', businessAId)
+      .send({
+        transaction_type: 'CREDIT',
+        customer_id: prefix,
+        amount: '20.00',
+        idempotency_key: `search-balance-${prefix}`,
+      });
+    expect(credit.status).toBe(201);
+
+    const search = async (query: Record<string, string | number>) => {
+      const res = await customers
+        .get('/api/customers')
+        .query(query)
+        .set('Authorization', `Bearer ${staffA.accessToken}`)
+        .set('X-Business-Id', businessAId);
+      expect(res.status).toBe(200);
+      return res.body;
+    };
+    expect(await search({ q: 'Narinder', limit: 1 })).toMatchObject({
+      customers: [{ id: exact }],
+      total: 2,
+    });
+    expect(await search({ q: 'Narinder', limit: 1, offset: 1 })).toMatchObject({
+      customers: [{ id: prefix, balance: '20.00' }],
+      total: 2,
+    });
+    expect(await search({ q: 'Narindar kumr', filter: 'due' })).toMatchObject({
+      customers: [{ id: prefix, balance: '20.00' }],
+      total: 1,
+    });
+    expect(await search({ q: '602-345' })).toMatchObject({
+      customers: [{ id: exact }],
+      total: 1,
+    });
+  });
+
   it('supports single same-business REVERSAL, blocks double-reversal and cross-tenant reversal, and rejects cross-business composite FKs at DB level', async () => {
     const custARes = await request(app)
       .post('/api/customers')

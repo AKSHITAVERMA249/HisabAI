@@ -71,6 +71,7 @@ const rawApiEnvSchema = z.object({
   PAYMENT_PROVIDER: z.enum(['mock']).default('mock'),
   PAYMENT_WEBHOOK_SECRET: z.string().min(1).default('hisabai-dev-payment-webhook-secret'),
   INTERNAL_REMINDERS_TOKEN: z.string().min(1).default('hisabai-dev-internal-reminders-token'),
+  ALLOW_DEMO_CHECKOUT: z.enum(['true', 'false']).optional(),
   BILLING_PROVIDER: z.enum(['stub']).default('stub'),
   SENTRY_DSN: z.string().trim().default(''),
   SENTRY_ENVIRONMENT: z.string().trim().min(1).default('development'),
@@ -110,6 +111,7 @@ export interface ApiEnv {
   PAYMENT_PROVIDER: 'mock';
   PAYMENT_WEBHOOK_SECRET: string;
   INTERNAL_REMINDERS_TOKEN: string;
+  ALLOW_DEMO_CHECKOUT?: boolean;
   BILLING_PROVIDER: 'stub';
   SENTRY_DSN: string;
   SENTRY_ENVIRONMENT: string;
@@ -151,6 +153,10 @@ export function parseEnv(raw: Record<string, string | undefined>): ApiEnv {
     PAYMENT_PROVIDER: parsed.PAYMENT_PROVIDER,
     PAYMENT_WEBHOOK_SECRET: parsed.PAYMENT_WEBHOOK_SECRET,
     INTERNAL_REMINDERS_TOKEN: parsed.INTERNAL_REMINDERS_TOKEN,
+    ALLOW_DEMO_CHECKOUT:
+      parsed.ALLOW_DEMO_CHECKOUT === undefined
+        ? parsed.NODE_ENV !== 'production'
+        : parsed.ALLOW_DEMO_CHECKOUT === 'true',
     BILLING_PROVIDER: parsed.BILLING_PROVIDER,
     SENTRY_DSN: parsed.SENTRY_DSN,
     SENTRY_ENVIRONMENT: parsed.SENTRY_ENVIRONMENT,

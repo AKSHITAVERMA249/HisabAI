@@ -34,6 +34,15 @@ describe('API environment configuration', () => {
     expect(env.SUPABASE_SERVICE_ROLE_KEY).toBe(VALID_ENV.SUPABASE_SERVICE_ROLE_KEY);
   });
 
+  it('requires explicit demo checkout opt-in for a production-mode staging server', () => {
+    expect(parseEnv({ ...VALID_ENV, NODE_ENV: 'production' }).ALLOW_DEMO_CHECKOUT).toBe(false);
+    expect(
+      parseEnv({ ...VALID_ENV, NODE_ENV: 'production', ALLOW_DEMO_CHECKOUT: 'true' })
+        .ALLOW_DEMO_CHECKOUT,
+    ).toBe(true);
+    expect(parseEnv(VALID_ENV).ALLOW_DEMO_CHECKOUT).toBe(true);
+  });
+
   it('parses comma-separated CORS_ALLOWED_ORIGINS', () => {
     const env = parseEnv({
       ...VALID_ENV,

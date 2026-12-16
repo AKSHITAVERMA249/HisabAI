@@ -5,6 +5,7 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import dotenv from 'dotenv';
 import type { Pool } from 'pg';
 import request from 'supertest';
+import { extractText } from 'unpdf';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { IntentResult } from '@hisabai/shared';
 import { createApp } from '../app.js';
@@ -13,7 +14,6 @@ import { createDbPool } from '../db/pool.js';
 import { createSupabaseAdminClient } from '../lib/supabase.js';
 import type { AIProvider } from '../modules/ai/types.js';
 import { createCustomerService } from '../modules/khata/customerService.js';
-import { createLedgerService } from '../modules/khata/ledgerService.js';
 import { transitionOnboarding } from '../modules/onboarding/stateMachine.js';
 import { computeMetaSignature } from '../modules/whatsapp/signature.js';
 import type { WhatsAppButton, WhatsAppClient } from '../modules/whatsapp/whatsappClient.js';
@@ -521,16 +521,18 @@ describe('SPEC 09 Dairy module integration', () => {
       .set('x-business-id', dairyBizId);
     expect(preBalRes.body.current_balance).toBe('0.00');
 
-    // Record a ₹200 advance (CREDIT) for Ramesh (timestamp is today IST, inside 2026-12-01..2026-12-15)
-    const ledgerService = createLedgerService({ pool });
-    await ledgerService.addCredit(
-      { businessId: dairyBizId, actorId: dairyOwnerId, role: 'owner' },
-      {
-        customerId: rameshId,
-        amount: '200.00',
-        description: 'Cattle feed advance',
-        idempotencyKey: `ramesh-adv-${runSuffix}`,
-      },
+    // Seed the append-only advance at a fixed date inside the settlement period.
+    await pool.query(
+      `WITH advance AS (
+         INSERT INTO public.transactions
+           (business_id, customer_id, transaction_type, amount, created_by, idempotency_key, created_at)
+         VALUES ($1, $2, 'CREDIT', 200, $3, $4, '2026-12-10T10:00:00Z')
+         RETURNING id, created_at
+       )
+       INSERT INTO public.ledger_entries
+         (business_id, customer_id, transaction_id, entry_type, amount, created_at)
+       SELECT $1, $2, id, 'CREDIT', 200, created_at FROM advance`,
+      [dairyBizId, rameshId, dairyOwnerId, `ramesh-adv-${runSuffix}`],
     );
 
     // Sum of Ramesh milk records in Dec 1..15: 250.00 + 600.00 + 288.00 = 1138.00
@@ -568,6 +570,19 @@ describe('SPEC 09 Dairy module integration', () => {
       });
     expect(dupSettleRes.status).toBe(409);
 
+    const overlapRes = await request(app)
+      .post('/api/dairy/settlements')
+      .set('Authorization', `Bearer ${dairyOwnerToken}`)
+      .set('x-business-id', dairyBizId)
+      .send({
+        customer_id: rameshId,
+        period_start: '2026-12-10',
+        period_end: '2026-12-20',
+        deductions: '0.00',
+        idempotency_key: `settle-ramesh-overlap-${runSuffix}`,
+      });
+    expect(overlapRes.status).toBe(409);
+
     // Ledger balance must now equal +200 - 1138 + 38 = -900.00 (business owes Ramesh ₹900)
     const afterSettleBal = await request(app)
       .get(`/api/ledger/${rameshId}`)
@@ -583,6 +598,29 @@ describe('SPEC 09 Dairy module integration', () => {
     expect(pdfRes.status).toBe(200);
     expect(pdfRes.headers['content-type']).toContain('application/pdf');
     expect((pdfRes.body as Buffer).subarray(0, 5).toString('utf8')).toBe('%PDF-');
+
+    const lateRecord = await request(app)
+      .post('/api/dairy/records')
+      .set('Authorization', `Bearer ${dairyOwnerToken}`)
+      .set('x-business-id', dairyBizId)
+      .send({
+        customer_id: rameshId,
+        record_date: '2026-12-14',
+        session: 'evening',
+        quantity_litres: '2.00',
+        idempotency_key: `milk-late-settlement-${runSuffix}`,
+      });
+    expect(lateRecord.status).toBe(201);
+
+    const reissued = await request(app)
+      .get(`/api/dairy/settlements/${settlementId}/pdf`)
+      .set('Authorization', `Bearer ${dairyOwnerToken}`)
+      .set('x-business-id', dairyBizId);
+    expect(reissued.status).toBe(200);
+    const extract = (body: Buffer) => extractText(new Uint8Array(body), { mergePages: true });
+    const originalText = (await extract(pdfRes.body)).text;
+    expect(originalText).toContain('2026-12-10');
+    expect((await extract(reissued.body)).text).toBe(originalText);
 
     // Reversal reverses settlement ledger transactions cleanly and returns balance to +200.00
     const revRes = await request(app)

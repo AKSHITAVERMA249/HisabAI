@@ -13,6 +13,8 @@ services:
         value: staging
       - key: PORT
         value: '3001'
+      - key: ALLOW_DEMO_CHECKOUT
+        value: 'true'
       - key: PAYMENT_PROVIDER
         value: mock
       - key: BILLING_PROVIDER

@@ -48,7 +48,7 @@ export function createWebhooksRouter({
     res.status(200).type('text/plain').send(challenge);
   });
 
-  router.post('/api/webhooks/whatsapp', (req, res, next) => {
+  router.post('/api/webhooks/whatsapp', async (req, res, next) => {
     const signatureHeader = req.header('x-hub-signature-256');
     if (!verifyMetaSignature(req.rawBody, signatureHeader, env.WHATSAPP_APP_SECRET)) {
       next(new AppError(401, 'UNAUTHORIZED', 'Invalid webhook signature'));
@@ -56,9 +56,7 @@ export function createWebhooksRouter({
     }
 
     const payload = WhatsAppWebhookPayloadSchema.parse(req.body);
-    inboundProcessor.enqueueWebhookPayload(payload);
-
-    // Respond 200 fast; processing runs async in-process
+    await inboundProcessor.enqueueWebhookPayload(payload);
     res.status(200).json({ status: 'ok' });
   });
 

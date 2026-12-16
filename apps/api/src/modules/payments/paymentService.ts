@@ -13,6 +13,7 @@ import type { PaymentProvider } from './types.js';
 export interface PaymentServiceDeps {
   pool: DbPoolLike;
   paymentProvider: PaymentProvider;
+  checkoutEnabled?: boolean;
   ledgerService: ReturnType<typeof createLedgerService>;
   logger?: Logger;
   now?: () => Date;
@@ -52,6 +53,8 @@ export function createPaymentService(deps: PaymentServiceDeps) {
   const nowFn = deps.now ?? (() => new Date());
 
   return {
+    checkoutEnabled: deps.checkoutEnabled !== false,
+
     async getMerchantAccount(businessId: string): Promise<MerchantPaymentAccountRow | null> {
       const res = await pool.query<MerchantPaymentAccountRow>(
         `SELECT
@@ -142,6 +145,9 @@ export function createPaymentService(deps: PaymentServiceDeps) {
       amount?: string;
       idempotencyKey: string;
     }): Promise<PaymentRequestRow> {
+      if (!this.checkoutEnabled) {
+        throw new AppError(503, 'SERVICE_UNAVAILABLE', 'Payment checkout is unavailable');
+      }
       const existing = await pool.query<PaymentRequestRow>(
         `SELECT
            id, business_id, customer_id, merchant_account_id, provider,
@@ -306,6 +312,9 @@ export function createPaymentService(deps: PaymentServiceDeps) {
       signatureHeader: string | undefined;
       body: unknown;
     }): Promise<{ status: 'processed' | 'duplicate' | 'flagged' | 'ignored'; reason?: string }> {
+      if (!this.checkoutEnabled) {
+        throw new AppError(503, 'SERVICE_UNAVAILABLE', 'Payment checkout is unavailable');
+      }
       if (params.providerName !== paymentProvider.name) {
         throw new AppError(404, 'NOT_FOUND', 'Unsupported payment provider');
       }

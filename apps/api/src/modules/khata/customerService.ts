@@ -1,6 +1,5 @@
 import {
   CreateCustomerBodySchema,
-  parseDecimalToPaise,
   UpdateCustomerBodySchema,
   type BusinessRole,
   type CreateCustomerBody,
@@ -10,7 +9,7 @@ import {
 } from '@hisabai/shared';
 import { AppError } from '../../middleware/errorHandler.js';
 import { writeAuditLog, type DbPoolLike, type DbQueryable } from '../../services/auditLog.js';
-import { normalizeCustomerName, scoreCustomerMatch } from './normalize.js';
+import { customerSearchAnchors, normalizeCustomerName, scoreCustomerMatch } from './normalize.js';
 
 export interface KhataActorContext {
   businessId: string;
@@ -58,6 +57,7 @@ export function createCustomerService(pool: DbPoolLike) {
     async create(
       ctx: KhataActorContext,
       rawInput: CreateCustomerBody,
+      whatsappCreationKey?: string,
     ): Promise<CustomerWithBalance> {
       const input = CreateCustomerBodySchema.parse(rawInput);
       const nameNormalized = normalizeCustomerName(input.name);
@@ -67,8 +67,10 @@ export function createCustomerService(pool: DbPoolLike) {
 
       try {
         const res = await pool.query<Omit<CustomerRow, 'balance'>>(
-          `INSERT INTO public.customers (business_id, name, name_normalized, phone)
-           VALUES ($1, $2, $3, $4)
+          `INSERT INTO public.customers (business_id, name, name_normalized, phone, whatsapp_creation_key)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (business_id, whatsapp_creation_key) DO UPDATE
+           SET whatsapp_creation_key = EXCLUDED.whatsapp_creation_key
            RETURNING
              id,
              business_id,
@@ -77,7 +79,13 @@ export function createCustomerService(pool: DbPoolLike) {
              phone,
              archived_at::text AS archived_at,
              created_at::text AS created_at`,
-          [ctx.businessId, input.name, nameNormalized, input.phone ?? null],
+          [
+            ctx.businessId,
+            input.name,
+            nameNormalized,
+            input.phone ?? null,
+            whatsappCreationKey ?? null,
+          ],
         );
 
         const row = res.rows[0];
@@ -105,52 +113,7 @@ export function createCustomerService(pool: DbPoolLike) {
       businessId: string,
       options: { q?: string; includeArchived?: boolean } = {},
     ): Promise<CustomerWithBalance[]> {
-      const includeArchived = options.includeArchived === true;
-      const res = await pool.query<CustomerRow>(
-        `SELECT
-           c.id,
-           c.business_id,
-           c.name,
-           c.name_normalized,
-           c.phone,
-           c.archived_at::text AS archived_at,
-           c.created_at::text AS created_at,
-           COALESCE(cb.balance, 0)::numeric(14,2)::text AS balance
-         FROM public.customers c
-         LEFT JOIN public.customer_balances cb
-           ON cb.business_id = c.business_id
-          AND cb.customer_id = c.id
-         WHERE c.business_id = $1
-           AND ($2::boolean OR c.archived_at IS NULL)
-         ORDER BY c.created_at ASC, c.id ASC`,
-        [businessId, includeArchived],
-      );
-
-      const rawQuery = options.q?.trim() ?? '';
-      if (!rawQuery) {
-        return res.rows;
-      }
-
-      const normalizedQuery = normalizeCustomerName(rawQuery);
-      const digitQuery = rawQuery.replace(/\D/g, '');
-
-      const scored: Array<{ score: number; row: CustomerWithBalance }> = [];
-      for (const row of res.rows) {
-        const nameScore = normalizedQuery
-          ? scoreCustomerMatch(row.name_normalized, normalizedQuery)
-          : null;
-        const phoneMatched =
-          digitQuery.length >= 3 && row.phone !== null && row.phone.includes(digitQuery);
-
-        if (nameScore !== null) {
-          scored.push({ score: nameScore, row });
-        } else if (phoneMatched) {
-          scored.push({ score: 2, row });
-        }
-      }
-
-      scored.sort((a, b) => a.score - b.score);
-      return scored.map((entry) => entry.row);
+      return (await this.searchPaginated(businessId, options)).customers;
     },
 
     async searchPaginated(
@@ -172,17 +135,18 @@ export function createCustomerService(pool: DbPoolLike) {
       const filter = options.filter ?? 'all';
       const offset = options.offset ?? 0;
 
+      const balanceClause =
+        filter === 'due'
+          ? 'AND COALESCE(cb.balance, 0) > 0'
+          : filter === 'advance'
+            ? 'AND COALESCE(cb.balance, 0) < 0'
+            : filter === 'settled'
+              ? 'AND COALESCE(cb.balance, 0) = 0'
+              : '';
+
       if (!rawQuery) {
         const includeArchived = options.includeArchived === true;
         const limit = options.limit ?? null;
-        const balanceClause =
-          filter === 'due'
-            ? 'AND COALESCE(cb.balance, 0) > 0'
-            : filter === 'advance'
-              ? 'AND COALESCE(cb.balance, 0) < 0'
-              : filter === 'settled'
-                ? 'AND COALESCE(cb.balance, 0) = 0'
-                : '';
 
         const [countRes, rowsRes] = await Promise.all([
           pool.query<{ total: string }>(
@@ -229,33 +193,72 @@ export function createCustomerService(pool: DbPoolLike) {
         };
       }
 
-      const matched = await this.search(businessId, {
-        q: rawQuery,
-        includeArchived: options.includeArchived,
-      });
+      const normalizedQuery = normalizeCustomerName(rawQuery);
+      const digits = rawQuery.replace(/\D/g, '');
+      const phoneQuery = digits.length >= 3 ? digits : null;
+      const candidates = await pool.query<Pick<CustomerRow, 'id' | 'name_normalized' | 'phone'>>(
+        `SELECT c.id, c.name_normalized, c.phone
+         FROM public.customers c
+         WHERE c.business_id = $1
+           AND ($2::boolean OR c.archived_at IS NULL)
+           AND (
+             EXISTS (SELECT 1 FROM unnest($3::text[]) anchor WHERE strpos(c.name_normalized, anchor) > 0)
+             OR strpos(c.phone, $4::text) > 0
+           )
+         ORDER BY c.created_at, c.id`,
+        [
+          businessId,
+          options.includeArchived === true,
+          customerSearchAnchors(normalizedQuery),
+          phoneQuery,
+        ],
+      );
 
-      const filtered =
-        filter === 'all'
-          ? matched
-          : matched.filter((row) => {
-              const paise = parseDecimalToPaise(row.balance, { allowNegative: true }) ?? 0n;
-              if (filter === 'due') {
-                return paise > 0n;
-              }
-              if (filter === 'advance') {
-                return paise < 0n;
-              }
-              return paise === 0n;
-            });
+      const ranked = [];
+      for (const candidate of candidates.rows) {
+        const nameScore = normalizedQuery
+          ? scoreCustomerMatch(candidate.name_normalized, normalizedQuery)
+          : null;
+        const score = nameScore ?? (phoneQuery && candidate.phone?.includes(phoneQuery) ? 2 : null);
+        if (score !== null) ranked.push({ id: candidate.id, score });
+      }
+      ranked.sort((a, b) => a.score - b.score);
+      let ids = ranked.map((row) => row.id);
 
-      const total = filtered.length;
-      const limit = options.limit ?? (total > 0 ? total : 20);
-      const customers =
-        options.limit !== undefined || offset > 0
-          ? filtered.slice(offset, offset + limit)
-          : filtered;
+      if (balanceClause && ids.length > 0) {
+        const filtered = await pool.query<{ id: string }>(
+          `SELECT matched.id
+           FROM unnest($2::uuid[]) WITH ORDINALITY matched(id, position)
+           CROSS JOIN LATERAL (
+             SELECT COALESCE(SUM(amount), 0)::numeric(14,2) AS balance
+             FROM public.ledger_entries WHERE business_id = $1 AND customer_id = matched.id
+           ) cb
+           WHERE TRUE ${balanceClause}
+           ORDER BY matched.position`,
+          [businessId, ids],
+        );
+        ids = filtered.rows.map((row) => row.id);
+      }
 
-      return { customers, total, limit, offset };
+      const total = ids.length;
+      const limit = options.limit ?? (total || 20);
+      const page = ids.slice(offset, offset + limit);
+      if (page.length === 0) return { customers: [], total, limit, offset };
+
+      const rows = await pool.query<CustomerRow>(
+        `SELECT c.id, c.business_id, c.name, c.name_normalized, c.phone,
+                c.archived_at::text AS archived_at, c.created_at::text AS created_at,
+                cb.balance
+         FROM unnest($2::uuid[]) WITH ORDINALITY matched(id, position)
+         JOIN public.customers c ON c.business_id = $1 AND c.id = matched.id
+         CROSS JOIN LATERAL (
+           SELECT COALESCE(SUM(amount), 0)::numeric(14,2)::text AS balance
+           FROM public.ledger_entries WHERE business_id = $1 AND customer_id = c.id
+         ) cb
+         ORDER BY matched.position`,
+        [businessId, page],
+      );
+      return { customers: rows.rows, total, limit, offset };
     },
 
     async getById(businessId: string, customerId: string): Promise<CustomerWithBalance> {

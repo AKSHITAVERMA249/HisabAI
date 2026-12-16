@@ -26,6 +26,29 @@ import {
   getRecentIstMonths,
 } from './normalize.js';
 
+const REPORT_TOTALS_SQL = `
+  (
+    COALESCE(SUM(CASE WHEN t.transaction_type = 'SALE' THEN t.amount ELSE 0 END), 0)
+    - COALESCE(
+        SUM(
+          CASE
+            WHEN t.transaction_type = 'REVERSAL' AND orig.transaction_type = 'SALE'
+            THEN t.amount
+            ELSE 0
+          END
+        ),
+        0
+      )
+  )::numeric(14,2)::text AS total_sales,
+  COALESCE(
+    SUM(CASE WHEN t.transaction_type = 'CREDIT' THEN t.amount ELSE 0 END),
+    0
+  )::numeric(14,2)::text AS credit_added,
+  COALESCE(
+    SUM(CASE WHEN t.transaction_type = 'PAYMENT' THEN t.amount ELSE 0 END),
+    0
+  )::numeric(14,2)::text AS payments_collected`;
+
 export interface LedgerServiceDeps {
   pool: DbPoolLike;
   maxTransactionAmountInr?: number;
@@ -920,27 +943,7 @@ export function createLedgerService(deps: LedgerServiceDeps) {
           transaction_count: string;
         }>(
           `SELECT
-             (
-               COALESCE(SUM(CASE WHEN t.transaction_type = 'SALE' THEN t.amount ELSE 0 END), 0)
-               - COALESCE(
-                   SUM(
-                     CASE
-                       WHEN t.transaction_type = 'REVERSAL' AND orig.transaction_type = 'SALE'
-                       THEN t.amount
-                       ELSE 0
-                     END
-                   ),
-                   0
-                 )
-             )::numeric(14,2)::text AS total_sales,
-             COALESCE(
-               SUM(CASE WHEN t.transaction_type = 'CREDIT' THEN t.amount ELSE 0 END),
-               0
-             )::numeric(14,2)::text AS credit_added,
-             COALESCE(
-               SUM(CASE WHEN t.transaction_type = 'PAYMENT' THEN t.amount ELSE 0 END),
-               0
-             )::numeric(14,2)::text AS payments_collected,
+             ${REPORT_TOTALS_SQL},
              COUNT(t.id)::text AS transaction_count
            FROM public.transactions t
            LEFT JOIN public.transactions orig
@@ -1014,27 +1017,7 @@ export function createLedgerService(deps: LedgerServiceDeps) {
         }>(
           `SELECT
              (t.created_at AT TIME ZONE 'Asia/Kolkata')::date::text AS ist_date,
-             (
-               COALESCE(SUM(CASE WHEN t.transaction_type = 'SALE' THEN t.amount ELSE 0 END), 0)
-               - COALESCE(
-                   SUM(
-                     CASE
-                       WHEN t.transaction_type = 'REVERSAL' AND orig.transaction_type = 'SALE'
-                       THEN t.amount
-                       ELSE 0
-                     END
-                   ),
-                   0
-                 )
-             )::numeric(14,2)::text AS total_sales,
-             COALESCE(
-               SUM(CASE WHEN t.transaction_type = 'CREDIT' THEN t.amount ELSE 0 END),
-               0
-             )::numeric(14,2)::text AS credit_added,
-             COALESCE(
-               SUM(CASE WHEN t.transaction_type = 'PAYMENT' THEN t.amount ELSE 0 END),
-               0
-             )::numeric(14,2)::text AS payments_collected,
+             ${REPORT_TOTALS_SQL},
              COUNT(t.id)::text AS transaction_count
            FROM public.transactions t
            LEFT JOIN public.transactions orig
@@ -1137,27 +1120,7 @@ export function createLedgerService(deps: LedgerServiceDeps) {
         }>(
           `SELECT
              to_char(t.created_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM') AS period,
-             (
-               COALESCE(SUM(CASE WHEN t.transaction_type = 'SALE' THEN t.amount ELSE 0 END), 0)
-               - COALESCE(
-                   SUM(
-                     CASE
-                       WHEN t.transaction_type = 'REVERSAL' AND orig.transaction_type = 'SALE'
-                       THEN t.amount
-                       ELSE 0
-                     END
-                   ),
-                   0
-                 )
-             )::numeric(14,2)::text AS total_sales,
-             COALESCE(
-               SUM(CASE WHEN t.transaction_type = 'CREDIT' THEN t.amount ELSE 0 END),
-               0
-             )::numeric(14,2)::text AS credit_added,
-             COALESCE(
-               SUM(CASE WHEN t.transaction_type = 'PAYMENT' THEN t.amount ELSE 0 END),
-               0
-             )::numeric(14,2)::text AS payments_collected
+             ${REPORT_TOTALS_SQL}
            FROM public.transactions t
            LEFT JOIN public.transactions orig
              ON orig.business_id = t.business_id
@@ -1203,27 +1166,7 @@ export function createLedgerService(deps: LedgerServiceDeps) {
       }>(
         `SELECT
            (t.created_at AT TIME ZONE 'Asia/Kolkata')::date::text AS period,
-           (
-             COALESCE(SUM(CASE WHEN t.transaction_type = 'SALE' THEN t.amount ELSE 0 END), 0)
-             - COALESCE(
-                 SUM(
-                   CASE
-                     WHEN t.transaction_type = 'REVERSAL' AND orig.transaction_type = 'SALE'
-                     THEN t.amount
-                     ELSE 0
-                   END
-                 ),
-                 0
-               )
-           )::numeric(14,2)::text AS total_sales,
-           COALESCE(
-             SUM(CASE WHEN t.transaction_type = 'CREDIT' THEN t.amount ELSE 0 END),
-             0
-           )::numeric(14,2)::text AS credit_added,
-           COALESCE(
-             SUM(CASE WHEN t.transaction_type = 'PAYMENT' THEN t.amount ELSE 0 END),
-             0
-           )::numeric(14,2)::text AS payments_collected
+           ${REPORT_TOTALS_SQL}
          FROM public.transactions t
          LEFT JOIN public.transactions orig
            ON orig.business_id = t.business_id

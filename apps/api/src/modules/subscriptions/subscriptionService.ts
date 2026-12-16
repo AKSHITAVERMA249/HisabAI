@@ -16,6 +16,7 @@ import { getIstMonthString } from '../khata/normalize.js';
 export interface SubscriptionServiceDeps {
   pool: DbPoolLike;
   billingProvider: BillingProvider;
+  demoCheckoutEnabled?: boolean;
   logger?: Logger;
   now?: () => Date;
 }
@@ -416,6 +417,10 @@ export function createSubscriptionService(deps: SubscriptionServiceDeps) {
   }) {
     if (params.role !== 'owner' && params.role !== 'manager') {
       throw new AppError(403, 'FORBIDDEN', 'Only owner or manager can change subscription plans');
+    }
+
+    if (deps.demoCheckoutEnabled === false) {
+      throw new AppError(503, 'SERVICE_UNAVAILABLE', 'Subscription checkout is unavailable');
     }
 
     const planRes = await pool.query<{

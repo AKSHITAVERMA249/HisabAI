@@ -74,7 +74,11 @@ export async function generateDairySettlementPdf(params: {
     doc.moveDown(0.4);
 
     if (records.length === 0) {
-      doc.font('Helvetica').fontSize(10).fillColor('#64748b').text('No milk records found.');
+      doc
+        .font('Helvetica')
+        .fontSize(10)
+        .fillColor('#64748b')
+        .text('Itemized milk records are unavailable for this settlement.');
     } else {
       for (const rec of records) {
         const fatSnf = rec.fat || rec.snf ? ` | Fat:${rec.fat ?? '-'} SNF:${rec.snf ?? '-'}` : '';

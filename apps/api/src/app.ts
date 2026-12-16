@@ -178,6 +178,7 @@ export function createApp(deps: CreateAppDeps): Express {
       now: deps.now,
     });
     const whatsappClient = deps.whatsappClient ?? createWhatsAppClient({ env, logger });
+    const allowDemoCheckout = env.ALLOW_DEMO_CHECKOUT ?? env.NODE_ENV !== 'production';
     const paymentProvider =
       deps.paymentProvider ??
       createMockPaymentProvider({
@@ -187,6 +188,7 @@ export function createApp(deps: CreateAppDeps): Express {
     const paymentService = createPaymentService({
       pool: deps.pool,
       paymentProvider,
+      checkoutEnabled: allowDemoCheckout || paymentProvider.name !== 'mock',
       ledgerService,
       logger,
       now: deps.now,
@@ -208,6 +210,7 @@ export function createApp(deps: CreateAppDeps): Express {
     const subscriptionService = createSubscriptionService({
       pool: deps.pool,
       billingProvider,
+      demoCheckoutEnabled: allowDemoCheckout,
       logger,
       now: deps.now,
     });

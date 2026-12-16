@@ -443,6 +443,32 @@ describe('PostgreSQL RLS & append-only audit_logs integration', () => {
     expect(foreignProfileUpdate.data).toEqual([]);
   });
 
+  it('protects the disable flag and denies tenant reads on an existing session', async () => {
+    const flagPrivilege = await pool.query<{ can_update: boolean }>(
+      `SELECT has_column_privilege('authenticated', 'public.users_profile', 'disabled_at', 'UPDATE') AS can_update`,
+    );
+    expect(flagPrivilege.rows[0]?.can_update).toBe(false);
+
+    await pool.query('UPDATE public.users_profile SET disabled_at = now() WHERE id = $1', [
+      userA.id,
+    ]);
+    try {
+      for (const table of ['businesses', 'business_members', 'audit_logs']) {
+        const result = await userA.client.from(table).select('id');
+        expect(result.error).toBeNull();
+        expect(result.data).toEqual([]);
+      }
+    } finally {
+      await pool.query('UPDATE public.users_profile SET disabled_at = NULL WHERE id = $1', [
+        userA.id,
+      ]);
+    }
+
+    const restored = await userA.client.from('businesses').select('id');
+    expect(restored.error).toBeNull();
+    expect(restored.data).toEqual([{ id: businessAId }]);
+  });
+
   it('enforces append-only audit_logs by failing UPDATE and DELETE even via privileged DB role', async () => {
     await expect(
       pool.query(`UPDATE public.audit_logs SET action = 'tampered' WHERE id = $1`, [auditAId]),

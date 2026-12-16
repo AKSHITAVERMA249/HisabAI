@@ -14,7 +14,13 @@ import { createSupabaseAdminClient } from '../lib/supabase.js';
 import type { AIProvider } from '../modules/ai/types.js';
 import { createCustomerService } from '../modules/khata/customerService.js';
 import { createLedgerService } from '../modules/khata/ledgerService.js';
-import { computeMockPaymentSignature } from '../modules/payments/mockProvider.js';
+import {
+  computeMockPaymentSignature,
+  createMockPaymentProvider,
+} from '../modules/payments/mockProvider.js';
+import { createPaymentService } from '../modules/payments/paymentService.js';
+import { createReminderService } from '../modules/reminders/reminderService.js';
+import type { DbPoolLike } from '../services/auditLog.js';
 import { computeMetaSignature } from '../modules/whatsapp/signature.js';
 import type {
   WhatsAppButton,
@@ -326,6 +332,102 @@ describe('SPEC 08 Reminders and Payments acceptance integration', () => {
     if (pool) {
       await pool.end();
     }
+  });
+
+  it('blocks demo checkout in the production app', async () => {
+    const productionApp = createApp({
+      env: { ...env, NODE_ENV: 'production', ALLOW_DEMO_CHECKOUT: false },
+      pool,
+    });
+    const post = (path: string) =>
+      request(productionApp)
+        .post(path)
+        .set('Authorization', `Bearer ${ownerAToken}`)
+        .set('x-business-id', businessAId);
+    const payment = await post('/api/payments/requests').send({
+      customer_id: rameshId,
+      idempotency_key: `production-payment-${runSuffix}`,
+    });
+    expect(payment.status).toBe(503);
+    const billing = await post('/api/subscriptions/checkout').send({ plan_id: 'starter' });
+    expect(billing.status).toBe(503);
+  });
+
+  it('claims a reminder once and keeps it sent if audit logging fails', async () => {
+    const recorder = createWhatsAppRecorder();
+    let entered!: () => void;
+    let release!: () => void;
+    const sending = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const finishSend = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const auditFailurePool: DbPoolLike = {
+      connect: pool.connect.bind(pool),
+      query(sql, values) {
+        if (sql.includes('INSERT INTO public.audit_logs') && values?.[2] === 'reminder.sent') {
+          return Promise.reject(new Error('Simulated audit write failure'));
+        }
+        return pool.query(sql, values);
+      },
+    };
+    const ledgerService = createLedgerService({ pool });
+    const actor = { businessId: businessAId, actorId: ownerAId, role: 'owner' as const };
+    const customer = await createCustomerService(pool).create(actor, {
+      name: 'Concurrent reminder customer',
+      phone: `+9198${Math.floor(10000000 + Math.random() * 89999999)}`,
+    });
+    await ledgerService.addCredit(actor, {
+      customerId: customer.id,
+      amount: '200.00',
+      idempotencyKey: `concurrent-reminder-credit-${runSuffix}`,
+    });
+    const reminderService = createReminderService({
+      pool: auditFailurePool,
+      ledgerService,
+      paymentService: createPaymentService({
+        pool,
+        ledgerService,
+        paymentProvider: createMockPaymentProvider({
+          apiPublicUrl: env.API_PUBLIC_URL,
+          webhookSecret: env.PAYMENT_WEBHOOK_SECRET,
+        }),
+        checkoutEnabled: false,
+      }),
+      whatsappClient: {
+        ...recorder.client,
+        async sendTemplate(to, template) {
+          entered();
+          await finishSend;
+          await recorder.client.sendTemplate(to, template);
+        },
+      },
+    });
+    const reminderInput = {
+      ...actor,
+      customerId: customer.id,
+      reminderType: 'manual' as const,
+      approveImmediately: true,
+    };
+    const reminder = await reminderService.createReminder(reminderInput);
+    const otherReminder = await reminderService.createReminder(reminderInput);
+    const params = { ...actor, reminderId: reminder.id };
+    const first = reminderService.sendReminderById(params);
+    await Promise.race([sending, first]);
+    try {
+      expect((await reminderService.sendReminderById(params)).status).toBe('skipped');
+      const overlapping = await reminderService.sendReminderById({
+        ...params,
+        reminderId: otherReminder.id,
+      });
+      expect(overlapping.status).toBe('skipped');
+    } finally {
+      release();
+    }
+    expect(await first).toMatchObject({ status: 'sent', reminder: { status: 'sent' } });
+    expect((await reminderService.sendReminderById(params)).status).toBe('skipped');
+    expect(recorder.sent).toHaveLength(1);
   });
 
   it('defaults auto reminders to OFF and restricts settings & merchant account writes from staff', async () => {

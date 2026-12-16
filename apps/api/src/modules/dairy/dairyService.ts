@@ -587,6 +587,7 @@ export function createDairyService(deps: DairyServiceDeps) {
         to?: string;
         session?: MilkSession;
         customerId?: string;
+        recordIds?: string[];
       } = {},
     ): Promise<MilkRecord[]> {
       const conditions: string[] = ['mr.business_id = $1'];
@@ -613,6 +614,11 @@ export function createDairyService(deps: DairyServiceDeps) {
         conditions.push(`mr.customer_id = $${values.length}`);
       }
 
+      if (filters.recordIds) {
+        values.push(filters.recordIds);
+        conditions.push(`mr.id = ANY($${values.length}::uuid[])`);
+      }
+
       const res = await pool.query<MilkRecord>(
         `SELECT
            mr.id,
@@ -635,8 +641,8 @@ export function createDairyService(deps: DairyServiceDeps) {
            ON c.business_id = mr.business_id
           AND c.id = mr.customer_id
          WHERE ${conditions.join(' AND ')}
-         ORDER BY mr.record_date DESC, mr.session ASC, mr.created_at DESC
-         LIMIT 500`,
+         ORDER BY mr.record_date DESC, mr.session ASC, mr.created_at DESC, mr.id DESC
+         ${filters.recordIds ? '' : 'LIMIT 500'}`,
         values,
       );
       return res.rows;
@@ -761,6 +767,20 @@ export function createDairyService(deps: DairyServiceDeps) {
       try {
         await client.query('BEGIN');
 
+        const custRes = await client.query<{ id: string }>(
+          `SELECT c.id
+           FROM public.customers c
+           INNER JOIN public.businesses b ON b.id = c.business_id
+           WHERE c.business_id = $1
+             AND c.id = $2
+             AND b.business_type = 'dairy'
+           FOR UPDATE OF c`,
+          [ctx.businessId, input.customerId],
+        );
+        if (!custRes.rows[0]) {
+          throw new AppError(404, 'NOT_FOUND', 'Dairy customer not found');
+        }
+
         const existingIdem = await client.query<{ id: string }>(
           `SELECT id
            FROM public.settlements
@@ -779,27 +799,13 @@ export function createDairyService(deps: DairyServiceDeps) {
           return { settlement: existing!, deduplicated: true };
         }
 
-        const custRes = await client.query<{ id: string }>(
-          `SELECT c.id
-           FROM public.customers c
-           INNER JOIN public.businesses b ON b.id = c.business_id
-           WHERE c.business_id = $1
-             AND c.id = $2
-             AND b.business_type = 'dairy'
-           FOR UPDATE OF c`,
-          [ctx.businessId, input.customerId],
-        );
-        if (!custRes.rows[0]) {
-          throw new AppError(404, 'NOT_FOUND', 'Dairy customer not found');
-        }
-
         const activePeriodRes = await client.query<{ id: string }>(
           `SELECT id
            FROM public.settlements
            WHERE business_id = $1
              AND customer_id = $2
-             AND period_start = $3::date
-             AND period_end = $4::date
+             AND period_end >= $3::date
+             AND period_start <= $4::date
              AND status = 'generated'
            LIMIT 1`,
           [ctx.businessId, input.customerId, input.periodStart, input.periodEnd],
@@ -808,12 +814,16 @@ export function createDairyService(deps: DairyServiceDeps) {
           throw new AppError(
             409,
             'CONFLICT',
-            'Settlement already generated for this customer and period; reverse it to regenerate',
+            'Settlement overlaps an existing settlement for this customer; reverse it to regenerate',
           );
         }
 
-        const milkSumRes = await client.query<{ total_milk_amount: string }>(
-          `SELECT COALESCE(SUM(total_amount), 0)::numeric(14,2)::text AS total_milk_amount
+        const milkSumRes = await client.query<{
+          total_milk_amount: string;
+          record_ids: string[] | null;
+        }>(
+          `SELECT COALESCE(SUM(total_amount), 0)::numeric(14,2)::text AS total_milk_amount,
+                  array_agg(id) AS record_ids
            FROM public.milk_records
            WHERE business_id = $1
              AND customer_id = $2
@@ -916,9 +926,10 @@ export function createDairyService(deps: DairyServiceDeps) {
              idempotency_key,
              milk_ledger_transaction_id,
              deduction_ledger_transaction_id,
-             created_by
+             created_by,
+             milk_record_ids
            )
-           VALUES ($1, $2, $3::date, $4::date, $5, $6, $7, $8, 'generated', $9, $10, $11, $12)
+           VALUES ($1, $2, $3::date, $4::date, $5, $6, $7, $8, 'generated', $9, $10, $11, $12, $13)
            RETURNING id`,
           [
             ctx.businessId,
@@ -933,6 +944,7 @@ export function createDairyService(deps: DairyServiceDeps) {
             milkTxResult.transaction.id,
             deductionTxId,
             ctx.actorId,
+            milkSumRes.rows[0]?.record_ids,
           ],
         );
 
@@ -1126,11 +1138,14 @@ export function createDairyService(deps: DairyServiceDeps) {
       if (!settlement) {
         throw new AppError(404, 'NOT_FOUND', 'Settlement not found');
       }
-      const records = await this.listRecords(businessId, {
-        customerId: settlement.customer_id,
-        from: settlement.period_start,
-        to: settlement.period_end,
-      });
+      const snapshot = await pool.query<{ milk_record_ids: string[] | null }>(
+        'SELECT milk_record_ids FROM public.settlements WHERE business_id = $1 AND id = $2',
+        [businessId, settlementId],
+      );
+      const ids = snapshot.rows[0]?.milk_record_ids;
+      const records = ids
+        ? await this.listRecords(businessId, { customerId: settlement.customer_id, recordIds: ids })
+        : [];
       return { settlement, records };
     },
   };

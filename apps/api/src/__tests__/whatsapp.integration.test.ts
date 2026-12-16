@@ -217,6 +217,27 @@ describe('WhatsApp Cloud API webhook & end-to-end flow integration', () => {
     expect(invalidSigRes.status).toBe(401);
 
     const validSig = computeMetaSignature(Buffer.from(rawPayload, 'utf8'), env.WHATSAPP_APP_SECRET);
+    const queueFailureApp = createApp({
+      env,
+      pool: {
+        connect: pool.connect.bind(pool),
+        query(sql, values) {
+          if (sql.includes('INSERT INTO public.whatsapp_messages')) {
+            return Promise.reject(new Error('Simulated queue write failure'));
+          }
+          return pool.query(sql, values);
+        },
+      },
+      whatsappClient: recorder.client,
+    });
+    const unavailable = await request(queueFailureApp)
+      .post('/api/webhooks/whatsapp')
+      .set('Content-Type', 'application/json')
+      .set('X-Hub-Signature-256', validSig)
+      .send(rawPayload);
+    expect(unavailable.status).toBe(500);
+    expect(recorder.sent).toEqual([]);
+
     const validSigRes = await request(app)
       .post('/api/webhooks/whatsapp')
       .set('Content-Type', 'application/json')
@@ -604,6 +625,13 @@ describe('WhatsApp Cloud API webhook & end-to-end flow integration', () => {
       ],
     });
 
+    const pendingResult = await pool.query<{ pending_action: unknown }>(
+      'SELECT pending_action FROM public.conversation_state WHERE phone_e164 = $1',
+      [phoneE164],
+    );
+    const confirmedAction = pendingResult.rows[0]?.pending_action;
+    expect(confirmedAction).toMatchObject({ kind: 'confirm_tx' });
+
     const failMsgId = `wamid.fail.2.${crypto.randomUUID()}`;
     await processor.processWebhookPayload({
       object: 'whatsapp_business_account',
@@ -646,6 +674,44 @@ describe('WhatsApp Cloud API webhook & end-to-end flow integration', () => {
       [failMsgId],
     );
     expect(msgStatusRes.rows[0]?.processing_status).toBe('failed');
+
+    // Recover a different delivery interrupted after consuming the pending confirmation.
+    const interrupted = {
+      from: phoneDigits,
+      id: `wamid.interrupted.${crypto.randomUUID()}`,
+      type: 'text' as const,
+      text: { body: 'Haan' },
+    };
+    await pool.query(
+      `INSERT INTO public.whatsapp_messages
+         (sender_phone, message_id, message_type, inbound_message, confirmed_action, processing_status, created_at)
+       VALUES ($1, $2, 'text', $3::jsonb, $4::jsonb, 'processing', now() - interval '6 seconds')`,
+      [phoneE164, interrupted.id, JSON.stringify(interrupted), JSON.stringify(confirmedAction)],
+    );
+    const restarted = createInboundWhatsAppProcessor({
+      pool,
+      whatsappClient: recorder.client,
+      onboardingService,
+      customerService,
+      ledgerService: createLedgerService({ pool }),
+      aiProvider: createTestAIProvider(),
+    });
+    await restarted.drainQueue();
+    await restarted.processWebhookPayload({
+      object: 'whatsapp_business_account',
+      entry: [{ changes: [{ field: 'messages', value: { messages: [interrupted] } }] }],
+    });
+    expect(await createLedgerService({ pool }).getBalance(bizId, customer.id)).toMatchObject({
+      balance: '400.00',
+    });
+    const recovered = await pool.query(
+      `SELECT processing_status, inbound_message, confirmed_action
+       FROM public.whatsapp_messages WHERE message_id = $1`,
+      [interrupted.id],
+    );
+    expect(recovered.rows).toEqual([
+      { processing_status: 'done', inbound_message: null, confirmed_action: null },
+    ]);
   });
 
   it('prevents duplicate customer creation on parallel [Haan] double-tap confirmations', async () => {

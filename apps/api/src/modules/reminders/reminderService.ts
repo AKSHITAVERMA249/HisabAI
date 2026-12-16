@@ -367,7 +367,8 @@ export function createReminderService(deps: ReminderServiceDeps) {
              cancelled_reason = 'customer_opted_out'
          WHERE business_id = $1
            AND customer_id = $2
-           AND status IN ('pending', 'approved')`,
+           AND status IN ('pending', 'approved')
+           AND dispatch_started_at IS NULL`,
         [params.businessId, params.customerId],
       );
     }
@@ -567,7 +568,7 @@ export function createReminderService(deps: ReminderServiceDeps) {
            SET status = 'cancelled',
                cancelled_reason = $3
            WHERE business_id = $1
-             AND id = $2`,
+             AND id = $2 AND dispatch_started_at IS NULL`,
           [params.businessId, params.reminderId, cancelReason],
         );
 
@@ -612,10 +613,12 @@ export function createReminderService(deps: ReminderServiceDeps) {
       };
     }
 
-    let paymentRequestId = currentReminder.payment_request_id;
-    let paymentUrl = currentReminder.payment_url ?? null;
+    let paymentRequestId = paymentService.checkoutEnabled
+      ? currentReminder.payment_request_id
+      : null;
+    let paymentUrl = paymentService.checkoutEnabled ? (currentReminder.payment_url ?? null) : null;
 
-    if (params.includePaymentLink !== false) {
+    if (paymentService.checkoutEnabled && params.includePaymentLink !== false) {
       const merchantAccount = await paymentService.getMerchantAccount(params.businessId);
       if (
         merchantAccount &&
@@ -646,20 +649,99 @@ export function createReminderService(deps: ReminderServiceDeps) {
       ...(paymentUrl ? { payment_url: paymentUrl } : {}),
     });
 
+    const skipped = async (): Promise<SendReminderResult> => ({
+      sent: false,
+      status: 'skipped',
+      reason: 'duplicate_within_window',
+      reminder: await getReminderRow(params.businessId, params.reminderId),
+      paymentUrl: null,
+      templateName: null,
+      amount: eligibility.balance,
+    });
+
+    try {
+      const claimed = await pool.query(
+        `UPDATE public.reminders
+         SET dispatch_started_at = now()
+         WHERE business_id = $1 AND id = $2
+           AND status IN ('pending', 'approved', 'failed')
+           AND dispatch_started_at IS NULL`,
+        [params.businessId, params.reminderId],
+      );
+      if (!claimed.rowCount) return skipped();
+    } catch (error) {
+      if (
+        typeof error === 'object' &&
+        error !== null &&
+        'constraint' in error &&
+        error.constraint === 'idx_reminders_active_dispatch'
+      ) {
+        return skipped();
+      }
+      throw error;
+    }
+
+    // Another reminder may have finished while this one was preparing its payload.
+    const currentEligibility = await checkEligibility({
+      businessId: params.businessId,
+      customerId: currentReminder.customer_id,
+      now,
+    }).catch(async (error: unknown) => {
+      await pool.query(
+        `UPDATE public.reminders SET dispatch_started_at = NULL WHERE business_id = $1 AND id = $2`,
+        [params.businessId, params.reminderId],
+      );
+      throw error;
+    });
+    if (!currentEligibility.eligible || currentEligibility.balance !== eligibility.balance) {
+      await pool.query(
+        `UPDATE public.reminders SET dispatch_started_at = NULL WHERE business_id = $1 AND id = $2`,
+        [params.businessId, params.reminderId],
+      );
+      return skipped();
+    }
+
     try {
       await whatsappClient.sendTemplate(eligibility.customerPhone!, templatePayload);
-      const nowIso = now.toISOString();
-
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : 'WhatsApp send failed';
       await pool.query(
         `UPDATE public.reminders
-         SET status = 'sent',
-             sent_at = $3,
-             payment_request_id = COALESCE($4, payment_request_id)
-         WHERE business_id = $1
-           AND id = $2`,
-        [params.businessId, params.reminderId, nowIso, paymentRequestId],
+         SET status = 'failed', dispatch_started_at = NULL,
+             payment_request_id = COALESCE($3, payment_request_id)
+         WHERE business_id = $1 AND id = $2`,
+        [params.businessId, params.reminderId, paymentRequestId],
       );
+      await logReminderAttempt({
+        businessId: params.businessId,
+        reminderId: params.reminderId,
+        customerId: currentReminder.customer_id,
+        templateName,
+        status: 'failed',
+        error: errorMessage,
+      });
+      logger?.warn({ err: error, reminderId: params.reminderId }, 'Failed to send reminder');
+      return {
+        sent: false,
+        status: 'failed',
+        reason: errorMessage,
+        reminder: await getReminderRow(params.businessId, params.reminderId),
+        paymentUrl,
+        templateName,
+        amount: eligibility.balance,
+      };
+    }
 
+    // If this write fails, keep the claim for reconciliation rather than send again.
+    await pool.query(
+      `UPDATE public.reminders
+       SET status = 'sent', sent_at = $3, dispatch_started_at = NULL,
+           payment_request_id = COALESCE($4, payment_request_id)
+       WHERE business_id = $1 AND id = $2`,
+      [params.businessId, params.reminderId, now.toISOString(), paymentRequestId],
+    );
+
+    try {
       await logReminderAttempt({
         businessId: params.businessId,
         reminderId: params.reminderId,
@@ -667,7 +749,6 @@ export function createReminderService(deps: ReminderServiceDeps) {
         templateName,
         status: 'sent',
       });
-
       if (params.actorId) {
         await writeAuditLog(pool, {
           actorId: params.actorId,
@@ -683,48 +764,18 @@ export function createReminderService(deps: ReminderServiceDeps) {
           },
         });
       }
-
-      const updated = await getReminderRow(params.businessId, params.reminderId);
-      return {
-        sent: true,
-        status: 'sent',
-        reminder: updated,
-        paymentUrl,
-        templateName,
-        amount: eligibility.balance,
-      };
     } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : 'WhatsApp send failed';
-      await pool.query(
-        `UPDATE public.reminders
-         SET status = 'failed',
-             payment_request_id = COALESCE($3, payment_request_id)
-         WHERE business_id = $1
-           AND id = $2`,
-        [params.businessId, params.reminderId, paymentRequestId],
-      );
-
-      await logReminderAttempt({
-        businessId: params.businessId,
-        reminderId: params.reminderId,
-        customerId: currentReminder.customer_id,
-        templateName,
-        status: 'failed',
-        error: errorMessage,
-      });
-
-      logger?.warn({ err: error, reminderId: params.reminderId }, 'Failed to send reminder');
-      const updated = await getReminderRow(params.businessId, params.reminderId);
-      return {
-        sent: false,
-        status: 'failed',
-        reason: errorMessage,
-        reminder: updated,
-        paymentUrl,
-        templateName,
-        amount: eligibility.balance,
-      };
+      logger?.error({ err: error, reminderId: params.reminderId }, 'Failed to log sent reminder');
     }
+
+    return {
+      sent: true,
+      status: 'sent',
+      reminder: await getReminderRow(params.businessId, params.reminderId),
+      paymentUrl,
+      templateName,
+      amount: eligibility.balance,
+    };
   }
 
   async function createAndSendManualReminder(params: {
@@ -813,6 +864,7 @@ export function createReminderService(deps: ReminderServiceDeps) {
       `SELECT id, business_id
        FROM public.reminders
        WHERE status IN ('pending', 'approved')
+         AND dispatch_started_at IS NULL
          AND scheduled_at <= $1
        ORDER BY scheduled_at ASC
        LIMIT 200`,

@@ -361,7 +361,9 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
   const maxAmountPaise = BigInt(maxAmountInr) * 100n;
   const largeAmountPaise = BigInt(deps.largeAmountConfirmThresholdInr ?? 10_000) * 100n;
   const nowFn = deps.now ?? (() => new Date());
-  const activeTasks = new Set<Promise<void>>();
+  let drainTask: Promise<void> | undefined;
+  const queuedSenders = new Set<string>();
+  let recoveryRequested = false;
 
   async function upsertConversationState(
     phoneE164: string,
@@ -442,7 +444,9 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
        SET
          processing_status = $2,
          business_id = COALESCE($3, business_id),
-         error = $4
+         error = $4,
+         inbound_message = CASE WHEN $2::public.whatsapp_processing_status IN ('done', 'failed') THEN NULL ELSE inbound_message END,
+         confirmed_action = CASE WHEN $2::public.whatsapp_processing_status IN ('done', 'failed') THEN NULL ELSE confirmed_action END
        WHERE message_id = $1`,
       [messageId, status, options.businessId ?? null, options.error ?? null],
     );
@@ -738,8 +742,8 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
   }): Promise<{ businessId: string; replyText: string }> {
     const { pending, memberships } = params;
     const verified = memberships.find((m) => m.business_id === pending.business_id);
-    if (!verified) {
-      throw new Error('Membership no longer active');
+    if (!verified || verified.business_status === 'suspended') {
+      throw new Error('Business access no longer active');
     }
 
     const ctx = {
@@ -749,10 +753,14 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
     };
 
     if (pending.kind === 'confirm_add_customer') {
-      const created = await customerService.create(ctx, {
-        name: pending.customer_name,
-        ...(pending.phone ? { phone: pending.phone } : {}),
-      });
+      const created = await customerService.create(
+        ctx,
+        {
+          name: pending.customer_name,
+          ...(pending.phone ? { phone: pending.phone } : {}),
+        },
+        pending.idempotency_key,
+      );
       return {
         businessId: verified.business_id,
         replyText: WHATSAPP_MESSAGES.customerCreated(created.name),
@@ -771,9 +779,11 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
     }
 
     if (pending.kind === 'confirm_create_and_tx') {
-      const created = await customerService.create(ctx, {
-        name: pending.customer_name,
-      });
+      const created = await customerService.create(
+        ctx,
+        { name: pending.customer_name },
+        pending.idempotency_key,
+      );
       const txResult =
         pending.transaction_type === 'CREDIT'
           ? await ledgerService.addCredit(ctx, {
@@ -938,7 +948,11 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
             resolvedCustomerId = cached.id;
             resolvedCustomerName = cached.name;
           } else {
-            const created = await customerService.create(ctx, { name: entry.customer_name });
+            const created = await customerService.create(
+              ctx,
+              { name: entry.customer_name },
+              entry.idempotency_key,
+            );
             resolvedCustomerId = created.id;
             resolvedCustomerName = created.name;
             createdCustomersByKey.set(cacheKey, { id: created.id, name: created.name });
@@ -1770,31 +1784,12 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
     }
   }
 
-  async function handleSingleMessage(msg: WhatsAppInboundMessage): Promise<void> {
+  async function handleSingleMessage(
+    msg: WhatsAppInboundMessage,
+    confirmedAction: unknown,
+  ): Promise<void> {
     const senderPhone = normalizeMetaPhoneToE164(msg.from);
     const extracted = extractInboundContent(msg);
-
-    // Mandatory idempotency: insert message_id first; skip duplicate deliveries.
-    const insertRes = await pool.query<{ id: string }>(
-      `INSERT INTO public.whatsapp_messages (
-         sender_phone,
-         message_id,
-         message_type,
-         content_reference,
-         processing_status
-       )
-       VALUES ($1, $2, $3, $4, 'received')
-       ON CONFLICT (message_id) DO NOTHING
-       RETURNING id`,
-      [senderPhone, msg.id, msg.type, extracted.contentReference],
-    );
-
-    if (insertRes.rows.length === 0) {
-      logger?.info({ messageId: msg.id }, 'Skipping duplicate WhatsApp message delivery');
-      return;
-    }
-
-    await markMessageStatus(msg.id, 'processing');
 
     let resolvedBusinessId: string | null = null;
 
@@ -1842,6 +1837,14 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
       if (memberships.some((m) => m.user_disabled_at !== null)) {
         await whatsappClient.sendText(senderPhone, WHATSAPP_MESSAGES.userDisabled());
         await markMessageStatus(msg.id, 'done');
+        return;
+      }
+
+      if (confirmedAction) {
+        const pending = PendingActionSchema.parse(confirmedAction);
+        const outcome = await executePendingConfirmation({ senderPhone, pending, memberships });
+        await whatsappClient.sendText(senderPhone, outcome.replyText);
+        await markMessageStatus(msg.id, 'done', { businessId: outcome.businessId });
         return;
       }
 
@@ -2060,17 +2063,20 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
           }
         }
 
-        const claimRes = await pool.query<{ pending_action: unknown }>(
-          `UPDATE public.conversation_state
-           SET pending_action = NULL,
-               expires_at = NULL,
-               updated_at = $2
-           WHERE phone_e164 = $1
-             AND pending_action IS NOT NULL
-             AND pending_action->>'kind' = $3
-             AND (expires_at IS NULL OR expires_at > $2::timestamptz)
-           RETURNING pending_action`,
-          [senderPhone, now.toISOString(), pendingAction.kind],
+        const claimRes = await pool.query(
+          `WITH claimed AS (
+             UPDATE public.conversation_state
+             SET pending_action = NULL, expires_at = NULL, updated_at = $2
+             WHERE phone_e164 = $1
+               AND pending_action = $3::jsonb
+               AND (expires_at IS NULL OR expires_at > $2::timestamptz)
+             RETURNING id
+           )
+           UPDATE public.whatsapp_messages
+           SET confirmed_action = $3::jsonb
+           WHERE message_id = $4 AND EXISTS (SELECT 1 FROM claimed)
+           RETURNING id`,
+          [senderPhone, now.toISOString(), JSON.stringify(convRow?.pending_action), msg.id],
         );
         if (claimRes.rows.length === 0) {
           await whatsappClient.sendText(senderPhone, WHATSAPP_MESSAGES.noPendingAction());
@@ -2414,14 +2420,10 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : 'Unexpected processing error';
       logger?.error({ err: error, messageId: msg.id }, 'Failed processing WhatsApp message');
-      try {
-        await markMessageStatus(msg.id, 'failed', {
-          businessId: resolvedBusinessId,
-          error: errorMessage.slice(0, 500),
-        });
-      } catch {
-        // ignore status update error
-      }
+      await markMessageStatus(msg.id, 'failed', {
+        businessId: resolvedBusinessId,
+        error: errorMessage.slice(0, 500),
+      });
       try {
         await whatsappClient.sendText(senderPhone, WHATSAPP_MESSAGES.friendlyFailure());
       } catch {
@@ -2430,50 +2432,128 @@ export function createInboundWhatsAppProcessor(deps: InboundProcessorDeps) {
     }
   }
 
-  async function processWebhookPayload(payload: WhatsAppWebhookPayload): Promise<void> {
+  async function enqueueWebhookPayload(payload: WhatsAppWebhookPayload): Promise<void> {
+    const messages = [];
     for (const entry of payload.entry) {
-      for (const change of entry.changes) {
-        const statuses = change.value.statuses ?? [];
-        for (const status of statuses) {
+      for (const { value } of entry.changes) {
+        for (const status of value.statuses ?? []) {
           logger?.info(
-            {
-              messageId: status.id,
-              deliveryStatus: status.status,
-              timestamp: status.timestamp,
-            },
+            { messageId: status.id, deliveryStatus: status.status, timestamp: status.timestamp },
             'WhatsApp message delivery status update',
           );
         }
 
-        const messages = change.value.messages ?? [];
-        for (const message of messages) {
-          await handleSingleMessage(message);
+        for (const message of value.messages ?? []) {
+          messages.push({
+            sender_phone: normalizeMetaPhoneToE164(message.from),
+            message_id: message.id,
+            message_type: message.type,
+            content_reference: extractInboundContent(message).contentReference,
+            inbound_message: message,
+          });
         }
+      }
+    }
+
+    if (messages.length === 0) return;
+    await pool.query(
+      `INSERT INTO public.whatsapp_messages
+         (sender_phone, message_id, message_type, content_reference, inbound_message)
+       SELECT sender_phone, message_id, message_type, content_reference, inbound_message
+       FROM jsonb_to_recordset($1::jsonb) AS message(
+         sender_phone text, message_id text, message_type text, content_reference text, inbound_message jsonb
+       )
+       ON CONFLICT (message_id) DO NOTHING`,
+      [JSON.stringify(messages)],
+    );
+    for (const message of messages) queuedSenders.add(message.sender_phone);
+    void startDrain();
+  }
+
+  async function processSender(senderPhone: string): Promise<void> {
+    const lock = await pool.connect();
+    try {
+      await lock.query('BEGIN');
+      // Serialize each conversation. The lock is released if the worker dies.
+      const claim = await lock.query<{ acquired: boolean }>(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended('hisabai.whatsapp:' || $1, 0)) AS acquired",
+        [senderPhone],
+      );
+      if (!claim.rows[0]?.acquired) return;
+
+      while (true) {
+        const next = await lock.query<{
+          inbound_message: WhatsAppInboundMessage;
+          confirmed_action: unknown;
+        }>(
+          `SELECT inbound_message, confirmed_action
+           FROM public.whatsapp_messages
+           WHERE sender_phone = $1 AND inbound_message IS NOT NULL
+             AND processing_status IN ('received', 'processing')
+           ORDER BY queue_position
+           LIMIT 1`,
+          [senderPhone],
+        );
+        const job = next.rows[0];
+        if (!job) return;
+        await markMessageStatus(job.inbound_message.id, 'processing');
+        await handleSingleMessage(job.inbound_message, job.confirmed_action);
+      }
+    } finally {
+      try {
+        await lock.query('ROLLBACK');
+        lock.release();
+      } catch (error) {
+        lock.release(error instanceof Error ? error : true);
       }
     }
   }
 
-  function enqueueWebhookPayload(payload: WhatsAppWebhookPayload): void {
-    const task = processWebhookPayload(payload)
-      .catch((err) => {
-        logger?.error({ err }, 'Unhandled error in async WhatsApp webhook processing');
-      })
-      .finally(() => {
-        activeTasks.delete(task);
-      });
+  function startDrain(): Promise<void> {
+    drainTask ??= (async () => {
+      try {
+        while (queuedSenders.size > 0 || recoveryRequested) {
+          if (recoveryRequested) {
+            recoveryRequested = false;
+            const pending = await pool.query<{ sender_phone: string }>(
+              `SELECT sender_phone
+               FROM public.whatsapp_messages
+               WHERE inbound_message IS NOT NULL AND processing_status IN ('received', 'processing')
+                 AND created_at <= now() - interval '5 seconds'
+               GROUP BY sender_phone ORDER BY min(queue_position) LIMIT 100`,
+            );
+            for (const { sender_phone } of pending.rows) queuedSenders.add(sender_phone);
+          }
+          for (const sender of queuedSenders) {
+            queuedSenders.delete(sender);
+            await processSender(sender);
+          }
+        }
+      } catch (error) {
+        logger?.error({ err: error }, 'WhatsApp queue drain failed');
+      } finally {
+        drainTask = undefined;
+      }
+    })();
+    return drainTask;
+  }
 
-    activeTasks.add(task);
+  function drainQueue(): Promise<void> {
+    recoveryRequested = true;
+    return startDrain();
   }
 
   async function waitForIdle(): Promise<void> {
-    while (activeTasks.size > 0) {
-      await Promise.all(Array.from(activeTasks));
-    }
+    await drainTask;
   }
 
   return {
-    processWebhookPayload,
+    async processWebhookPayload(payload: WhatsAppWebhookPayload): Promise<void> {
+      await enqueueWebhookPayload(payload);
+      await waitForIdle();
+    },
     enqueueWebhookPayload,
+    drainQueue,
     waitForIdle,
   };
 }

@@ -7,11 +7,15 @@ const env = loadEnvOrExit();
 const logger = createLogger(env);
 const pool = createDbPool(env);
 
+let recoverInboundMessages: (() => Promise<void>) | undefined;
 const app = createApp({
   env,
   logger,
   pool,
   checkDb: () => checkDbConnection(pool),
+  onWebhookProcessorReady: (processor) => {
+    recoverInboundMessages = processor.drainQueue;
+  },
 });
 
 const server = app.listen(env.PORT, () => {
@@ -25,6 +29,10 @@ const server = app.listen(env.PORT, () => {
   );
 });
 
+void recoverInboundMessages?.();
+const inboundRecoveryTimer = setInterval(() => void recoverInboundMessages?.(), 5000);
+inboundRecoveryTimer.unref();
+
 let isShuttingDown = false;
 
 function shutdown(signal: NodeJS.Signals): void {
@@ -32,6 +40,7 @@ function shutdown(signal: NodeJS.Signals): void {
     return;
   }
   isShuttingDown = true;
+  clearInterval(inboundRecoveryTimer);
 
   logger.info({ signal }, 'Shutting down HisabAI API server');
 

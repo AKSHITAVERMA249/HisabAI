@@ -1,9 +1,9 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppRoutes } from '../App';
-import { apiClient } from '../lib/api';
+import { apiClient, type CustomerLedgerStatementResponse } from '../lib/api';
 import { AuthContext, type AuthContextValue } from '../lib/auth';
 import { I18nProvider } from '../lib/i18n';
 
@@ -65,6 +65,14 @@ function createAuthenticatedAuth(overrides: Partial<AuthContextValue> = {}): Aut
   };
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((complete) => {
+    resolve = complete;
+  });
+  return { promise, resolve };
+}
+
 describe('DashboardPage & Auth Routing', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -95,6 +103,77 @@ describe('DashboardPage & Auth Routing', () => {
         screen.getByRole('heading', { name: /whatsapp magic link se login karein/i }),
       ).toBeInTheDocument();
     });
+  });
+
+  it('ignores an older statement response and clears the customer on business change', async () => {
+    const id = '44444444-1111-4111-8111-111111111111';
+    const customer = {
+      id,
+      business_id: BIZ_1_ID,
+      name: 'Ramesh Customer',
+      name_normalized: 'ramesh customer',
+      phone: null,
+      archived_at: null,
+      created_at: '2026-12-14T00:00:00Z',
+      balance: '20.00',
+    };
+    const nextCustomer = { ...customer, business_id: BIZ_2_ID, name: 'Gopal Customer' };
+    const pendingBusiness = deferred<{ customer: typeof customer }>();
+    vi.spyOn(apiClient, 'getCustomer').mockImplementation(async (_token, business) =>
+      business === BIZ_1_ID ? { customer } : pendingBusiness.promise,
+    );
+    const statement = (description: string): CustomerLedgerStatementResponse => ({
+      customer_id: id,
+      from: null,
+      to: null,
+      timezone: 'Asia/Kolkata',
+      opening_balance: '0.00',
+      closing_balance: '20.00',
+      current_balance: '20.00',
+      entries: [
+        {
+          id,
+          transaction_id: id,
+          entry_type: 'CREDIT',
+          amount: '20.00',
+          description,
+          created_at: '2026-12-14T00:00:00Z',
+        },
+      ],
+    });
+    const older = deferred<CustomerLedgerStatementResponse>();
+    vi.spyOn(apiClient, 'getCustomerLedger').mockImplementation(
+      async (_token, _business, _id, query) => {
+        if (query?.from === '2026-12-01') return older.promise;
+        return statement(query?.from ? 'Latest date range' : 'Unfiltered statement');
+      },
+    );
+    const routes = (businessId: string) => (
+      <I18nProvider initialLang="en">
+        <AuthContext.Provider value={createAuthenticatedAuth({ activeBusinessId: businessId })}>
+          <MemoryRouter initialEntries={[`/customers/${id}`]}>
+            <AppRoutes />
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </I18nProvider>
+    );
+    const view = render(routes(BIZ_1_ID));
+    await screen.findByText(/Unfiltered statement/);
+    const from = screen.getByLabelText('From Date');
+    const filter = screen.getByRole('button', { name: 'Filter' });
+    fireEvent.change(from, { target: { value: '2026-12-01' } });
+    fireEvent.click(filter);
+    fireEvent.change(from, { target: { value: '2026-12-10' } });
+    fireEvent.click(filter);
+    await screen.findByText(/Latest date range/);
+    await act(async () => older.resolve(statement('Stale date range')));
+    expect(screen.queryByText(/Stale date range/)).toBeNull();
+    expect(screen.getByText(/Latest date range/)).toBeInTheDocument();
+
+    view.rerender(routes(BIZ_2_ID));
+    expect(screen.queryByRole('heading', { name: 'Ramesh Customer' })).toBeNull();
+    await act(async () => pendingBusiness.resolve({ customer: nextCustomer }));
+    expect(await screen.findByRole('heading', { name: 'Gopal Customer' })).toBeInTheDocument();
   });
 
   it('loads KPI summary, recent transactions, and supports switching between multiple businesses', async () => {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import type {
   CreateTransactionBody,
@@ -15,6 +15,11 @@ import { useI18n } from '../lib/i18n';
 
 export function CustomerProfilePage() {
   const { id } = useParams<{ id: string }>();
+  const { accessToken, activeBusinessId } = useAuth();
+  return <CustomerProfile key={`${activeBusinessId}:${id}:${Boolean(accessToken)}`} id={id} />;
+}
+
+function CustomerProfile({ id }: { id?: string }) {
   const { accessToken, activeBusinessId, role } = useAuth();
   const { t } = useI18n();
 
@@ -32,8 +37,13 @@ export function CustomerProfilePage() {
     type: 'CREDIT' | 'PAYMENT' | 'SALE' | 'ADJUSTMENT';
   }>({ open: false, type: 'CREDIT' });
 
+  const latestRequest = useRef(0);
+  const appliedRange = useRef<{ from?: string; to?: string }>({});
+
   const loadData = useCallback(
-    async (range?: { from?: string; to?: string }) => {
+    async (range = appliedRange.current) => {
+      const request = ++latestRequest.current;
+      appliedRange.current = range;
       if (!accessToken || !activeBusinessId || !id) {
         setLoading(false);
         return;
@@ -49,12 +59,15 @@ export function CustomerProfilePage() {
             to: range?.to || undefined,
           }),
         ]);
+        if (request !== latestRequest.current) return;
         setCustomer(custRes.customer);
         setStatement(stmtRes);
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Unable to load customer profile');
+        if (request === latestRequest.current) {
+          setError(err instanceof Error ? err.message : 'Unable to load customer profile');
+        }
       } finally {
-        setLoading(false);
+        if (request === latestRequest.current) setLoading(false);
       }
     },
     [accessToken, activeBusinessId, id],
@@ -62,6 +75,9 @@ export function CustomerProfilePage() {
 
   useEffect(() => {
     void loadData();
+    return () => {
+      latestRequest.current += 1;
+    };
   }, [loadData]);
 
   async function handleEditCustomer(payload: UpdateCustomerBody | Record<string, unknown>) {
@@ -74,7 +90,7 @@ export function CustomerProfilePage() {
       customer.id,
       payload as UpdateCustomerBody,
     );
-    await loadData({ from: fromDate, to: toDate });
+    await loadData();
   }
 
   async function handleArchiveCustomer() {
@@ -89,7 +105,7 @@ export function CustomerProfilePage() {
       archived: true,
       confirm_non_zero_balance: isNonZero,
     });
-    await loadData({ from: fromDate, to: toDate });
+    await loadData();
   }
 
   async function handleAddTransaction(payload: CreateTransactionBody) {
@@ -97,7 +113,7 @@ export function CustomerProfilePage() {
       return;
     }
     await apiClient.createTransaction(accessToken, activeBusinessId, payload);
-    await loadData({ from: fromDate, to: toDate });
+    await loadData();
   }
 
   async function handleDownloadPdf() {

@@ -78,6 +78,32 @@ export function levenshteinDistance(a: string, b: string): number {
   return prev[b.length] ?? 0;
 }
 
+function customerMatchDistance(query: string): number {
+  return query.length >= 7 ? 2 : query.length >= 4 ? 1 : 0;
+}
+
+export function customerSearchAnchors(query: string): string[] {
+  if (!query) return [];
+  const firstToken = query.split(' ')[0]!;
+  // A match within k edits must preserve at least one of k+1 disjoint chunks.
+  return [
+    ...new Set(
+      [firstToken, query].flatMap((text) => {
+        const characters = Array.from(text);
+        const count = customerMatchDistance(text) + 1;
+        return Array.from({ length: count }, (_, i) =>
+          characters
+            .slice(
+              Math.floor((i * characters.length) / count),
+              Math.floor(((i + 1) * characters.length) / count),
+            )
+            .join(''),
+        );
+      }),
+    ),
+  ];
+}
+
 export function scoreCustomerMatch(
   normalizedTarget: string,
   normalizedQuery: string,
@@ -99,7 +125,7 @@ export function scoreCustomerMatch(
   const targetTokens = normalizedTarget.split(/\s+/).filter(Boolean);
 
   const allQueryTokensMatch = queryTokens.every((qt) => {
-    const maxDist = qt.length >= 7 ? 2 : qt.length >= 4 ? 1 : 0;
+    const maxDist = customerMatchDistance(qt);
     return targetTokens.some(
       (tt) => tt.startsWith(qt) || (maxDist > 0 && levenshteinDistance(tt, qt) <= maxDist),
     );
@@ -109,7 +135,7 @@ export function scoreCustomerMatch(
     return 3;
   }
 
-  const fullMaxDist = normalizedQuery.length >= 7 ? 2 : normalizedQuery.length >= 4 ? 1 : 0;
+  const fullMaxDist = customerMatchDistance(normalizedQuery);
   if (fullMaxDist > 0 && levenshteinDistance(normalizedTarget, normalizedQuery) <= fullMaxDist) {
     return 4;
   }
